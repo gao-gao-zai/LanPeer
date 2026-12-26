@@ -11,6 +11,10 @@ for permission in ("INTERNET", "ACCESS_NETWORK_STATE", "ACCESS_WIFI_STATE", "CHA
     name = f"android.permission.{permission}"
     if name not in known:
         root.insert(0, ET.Element("uses-permission", {f"{{{ns}}}name": name}))
+# Keep the chat composer above the Android IME (no overlay or extra permission).
+for activity in root.findall("./application/activity"):
+    if activity.get(f"{{{ns}}}name", "").endswith("MainActivity"):
+        activity.set(f"{{{ns}}}windowSoftInputMode", "adjustResize")
 tree.write(path, encoding="utf-8", xml_declaration=True)
 
 # Preserve native adapter in the generated Android Gradle source tree.

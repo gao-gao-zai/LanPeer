@@ -1,0 +1,99 @@
+# LanPeer 0.2 — Quiet Link design direction
+
+Goal: a usable messaging product, not an admin dashboard. A person opening the phone
+app should see conversations first and be able to start or return to a conversation
+with one familiar action. The Windows app must be designed for space and keyboard
+rather than stretch a phone layout. One restrained indigo accent and neutral ink /
+surface palette in light and dark mode; typography, spacing, and grouping carry
+hierarchy. The visual design and connected-device illustration are original,
+implemented with CSS and the project's existing open-source line icons.
+
+## Design research (official sources, reviewed before implementation)
+- Android [Common layouts](https://developer.android.com/design/ui/mobile/guides/layout-and-content/common-layouts),
+  [Canonical layouts](https://developer.android.com/develop/adaptive-apps/guides/canonical-layouts),
+  [Accessibility](https://developer.android.com/design/ui/mobile/guides/foundations/accessibility):
+  separate compact list/detail screens, adaptive two-pane layouts, touch-first
+  controls, clear back actions and alternatives to gestures.
+- Microsoft [List/details](https://learn.microsoft.com/en-us/windows/apps/design/controls/list-details)
+  and [Title bar](https://learn.microsoft.com/en-us/windows/apps/design/controls/title-bar):
+  keep selected item visible on expanded windows; preserve caption/window drag
+  semantics while integrating the title bar with the navigation surface.
+- Apple [Motion](https://developer.apple.com/design/human-interface-guidelines/motion),
+  [Toolbars](https://developer.apple.com/design/human-interface-guidelines/toolbars),
+  [Searching](https://developer.apple.com/design/human-interface-guidelines/searching):
+  motion conveys state change, not decoration; visible contextual actions and
+  search scope; respect reduced motion and use brief keyboard feedback.
+- Signal [Send a message](https://support.signal.org/hc/en-us/articles/360007060212-Send-a-message)
+  and [Chat Folders](https://support.signal.org/hc/en-us/articles/8323539335578-Chat-Folders):
+  composer starts with text and a focused attachment action; chat type filtering
+  remains close to conversations. Desktop and mobile navigation adapt.
+- Telegram [New Theme Editor / animation overview](https://telegram.org/blog/verifiable-apps-and-more)
+  and [Chat folders](https://telegram.org/blog/folders):
+  snappy transitions and compact scoped navigation; keep text selection available.
+  We borrow interaction principles, not colors, trademarks, screenshots or assets.
+
+## Audit of 0.1.1 (existing Chromium desktop + 390x844 phone captures)
+- Both had a desktop-like chrome, a marketing eyebrow, tiny text, muted low
+  contrast, redundant privacy card, sparse navigation and no clear primary
+  first-use action. Chat had a permanent two-row toolbar and fixed input area.
+- Outgoing avatars and full metadata on each message added visual noise.
+  Attachment buttons inside a form defaulted to submit; switching animated
+  conversations could retain outgoing views and duplicate drag/drop listeners.
+- Device pages overused bordered cards; raw fingerprint dominated the top.
+  Device state wasn't shown in context; discovery must not be called proof of
+  online status (nearby broadcast is an untrusted hint).
+- Native Android/Windows physical UI was not accessible in this environment.
+  User feedback was actual Android installation; screenshots are browser QA.
+
+## Version 0.2 design and behaviors
+- Mobile: no redundant desktop title header; 4-destination bottom navigation;
+  prominent chat title, search, All/Device/Group filters, a thumb-accessible
+  create-chat action, separate full-screen conversation, obvious back and
+  identity/profile. Attachments expand from the composer; Enter wraps on touch
+  keyboards, the send button sends, and the input grows to a bounded height.
+  Android uses adjustResize so keyboard contents are not covered. Browser
+  history back and explicit button support returning from detail; actual Android
+  system back/IME behavior needs device verification.
+- Desktop: compact custom caption bar, clear narrow navigation rail, sidebar
+  conversation list, selected state, detail with comfortable readable max width;
+  keyboard Ctrl+K (conversation search), Ctrl+N (new), Ctrl+F (in-chat search),
+  Enter send, Shift+Enter newline, Esc close search; drag/drop overlay and direct
+  attachment actions. 700px breakpoint collapses detail/list rather than squeeze.
+- Message history: date separators, clustered bubble shape, group sender
+  identification, visible delivery state, copy/delete menu and explicit file
+  open/save; jump to latest, only stick to bottom when user is near the latest,
+  drafts retained in-memory across page switches (not persistent).
+- Devices: visible nearby hint / not discovered, trust status distinct from
+  connectivity; name opens a conversation, contextual device management.
+  Pairing step order, independently verify full fingerprint (visible in
+  expanded local identity section), explicit confirmation unchanged.
+- Transfer screens show incoming and outgoing status, not pretend delivery.
+  Settings are flat sections instead of nested cards. Dark colors defined as
+  distinct tokens rather than inverted. System theme initial default.
+- Spring: stiffness 360/damping 34/mass .8, shared tiny nav/filter indicators,
+  composer tray, page entering, attachment button rotation, short button press
+  feedback. Only one chat is mounted during transitions, preventing duplicate
+  IPC subscriptions. CSS 150–260ms where appropriate; reduced-motion disables
+  transitions and motion distances (not forced smooth scrolling).
+- Android directory selection still unavailable via provider; show disabled
+  labeled folder affordance, ordinary files/images are supported. No change to
+  trust/protocol, file persistence, backend DB schema or signatures.
+
+## Acceptance and verification
+- Build `cd app && npm run build`.
+- Run `python scripts/ui-regression.py` with Python Playwright/Chromium. Test-only
+  fixture injects Tauri API calls into the browser (never bundled into app).
+  Screenshots of real production UI at desktop 1152x780 and mobile 390x844,
+  compact 360x640 reduced-motion preview, plus viewport shrink to emulate IME.
+  Tests check search/filter, chat selection and back, draft retention, submit
+  IPC, attachment tray, history search, pairing, device/transfer/settings
+  navigation, dark theme, no overflows/errors, and rapid control transitions.
+  This is not native platform integration or physical device performance proof.
+- `cargo test --locked -p lanpeer-core` executes the real TLS / storage / group /
+  file-stream tests. Native CI produces signed-debug Android ARM64 APK and
+  unsigned Windows x64 test installer. Native IME, OS back, real drag/drop,
+  rendering performance and two-device LAN remain physical acceptance steps.
+- Important: development debug signer may change between Android CI runs.
+  Existing app data is not migrated or modified by this redesign. Compare
+  certificates before installing over a prior version; don't uninstall an app
+  with valuable history just to bypass signature mismatch.
