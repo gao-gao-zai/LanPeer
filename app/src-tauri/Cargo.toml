@@ -1,6 +1,6 @@
 [package]
 name="lanpeer"
-version="0.1.0"
+version="0.1.1"
 edition="2021"
 [lib]
 name="lanpeer_app"
@@ -16,6 +16,14 @@ serde={version="1",features=["derive"]}
 anyhow="1"
 tokio={version="1",features=["rt-multi-thread","time"]}
 [profile.release]
-lto=true
-codegen-units=1
+lto="thin"
+codegen-units=8
 strip=true
+
+# Debug APKs use the Android developer signature, but stripping Rust debug
+# symbols and optimizing moderately keeps trial packages practical.
+[profile.dev]
+debug=0
+strip="symbols"
+opt-level=1
+incremental=false

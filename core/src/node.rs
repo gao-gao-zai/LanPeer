@@ -507,6 +507,100 @@ impl Node {
         }
         result
     }
+    /// Import a user-selected stream, including a non-seekable Android document
+    /// descriptor, into a private immutable outgoing file. Never buffer the
+    /// entire document or trust a provider-reported size.
+    pub async fn send_reader<R: std::io::Read + Send + 'static>(
+        &self,
+        conversation: &str,
+        name: String,
+        mut reader: R,
+    ) -> Result<String> {
+        use std::io::Write;
+        ensure!(p::safe_filename(&name), "document name is not portable");
+        self.recipients(conversation)?;
+        let id = Uuid::new_v4().to_string();
+        let dir = self.inner.root.join("files").join(&id);
+        let path = dir.join(&name);
+        let out = path.clone();
+        let root = self.inner.root.clone();
+        let (size, hash) = tokio::task::spawn_blocking(move || -> Result<_> {
+            fs::create_dir(&dir)?;
+            let result = (|| -> Result<_> {
+                let mut target = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&out)?;
+                let mut buf = vec![0u8; p::CHUNK];
+                let mut hash = blake3::Hasher::new();
+                let mut count = 0u64;
+                loop {
+                    let len = reader.read(&mut buf)?;
+                    if len == 0 {
+                        break;
+                    }
+                    count = count
+                        .checked_add(len as u64)
+                        .context("document size overflow")?;
+                    ensure!(count <= p::MAX_FILE, "document exceeds hard file limit");
+                    ensure!(
+                        fs2::available_space(&root)?.saturating_sub(128 * 1024 * 1024)
+                            >= len as u64,
+                        "insufficient disk reserve for document"
+                    );
+                    target.write_all(&buf[..len])?;
+                    hash.update(&buf[..len]);
+                }
+                target.sync_all()?;
+                Ok((count, hash.finalize().to_hex().to_string()))
+            })();
+            if result.is_err() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+            result
+        })
+        .await??;
+        let msg = Message {
+            id,
+            sender: self.id().into(),
+            group_id: String::new(),
+            sent_at: store::now(),
+            text: String::new(),
+            filename: name,
+            file_size: size,
+            file_hash: hash,
+            folder_archive: false,
+        };
+        let result = self.enqueue(conversation, msg, Some(path.clone()), true);
+        if result.is_err() {
+            if let Some(parent) = path.parent() {
+                let _ = fs::remove_dir_all(parent);
+            }
+        }
+        result
+    }
+    /// Write a previously received/sent file into an explicit system-selected
+    /// output stream. The caller owns destination selection and overwrite consent.
+    pub async fn save_to_writer<W: std::io::Write + Send + 'static>(
+        &self,
+        id: &str,
+        mut writer: W,
+    ) -> Result<()> {
+        let source = self.local_file(id)?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut source = fs::File::open(source)?;
+            ensure!(
+                source.metadata()?.len() <= p::MAX_FILE,
+                "file exceeds hard limit"
+            );
+            let copied = std::io::copy(&mut source.by_ref().take(p::MAX_FILE + 1), &mut writer)?;
+            ensure!(copied <= p::MAX_FILE, "file exceeds hard limit");
+            writer.flush()?;
+            Ok(())
+        })
+        .await??;
+        Ok(())
+    }
     pub async fn send_pasted(
         &self,
         conversation: &str,

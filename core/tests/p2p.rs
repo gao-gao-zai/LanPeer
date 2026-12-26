@@ -334,3 +334,30 @@ async fn folder_archive_clipboard_and_backup_without_private_key() {
     a.stop();
     b.stop();
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_import_and_export_adapters_preserve_bytes() {
+    let ar = TempDir::new().unwrap();
+    let br = TempDir::new().unwrap();
+    let a = node(&ar, 0).await;
+    let b = node(&br, 0).await;
+    pair(&a, &b);
+    let ida = a.id().to_owned();
+    let idb = b.id().to_owned();
+    let data: Vec<u8> = (0..1_000_000).map(|i| (i % 233) as u8).collect();
+    let reader = std::io::Cursor::new(data.clone());
+    let id = a
+        .send_reader(&idb, "document.dat".into(), reader)
+        .await
+        .unwrap();
+    eventually(|| {
+        b.history(&ida, None, 20, "")
+            .is_ok_and(|m| m.iter().any(|x| x.message.id == id))
+    })
+    .await;
+    let to = br.path().join("export.dat");
+    let writer = fs::File::create(&to).unwrap();
+    b.save_to_writer(&id, writer).await.unwrap();
+    assert_eq!(fs::read(&to).unwrap(), data);
+    a.stop();
+    b.stop();
+}

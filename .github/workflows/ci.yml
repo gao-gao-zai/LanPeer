@@ -25,7 +25,7 @@ jobs:
       - run: npm run build
         working-directory: app
   windows-test-installer:
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[android-ci]')
+    if: github.event_name != 'push' || (!contains(github.event.head_commit.message, '[android-ci]') && !contains(github.event.head_commit.message, '[android-only]'))
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -92,6 +92,15 @@ jobs:
       - run: python scripts/android-manifest.py
       - run: npm run tauri android build -- --debug --apk --target aarch64 --ci
         working-directory: app
+      - name: Verify Android package signature and ABI
+        shell: bash
+        run: |
+          apk="app/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk"
+          test -s "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk"
+          unzip -l "$apk" | grep 'lib/arm64-v8a/liblanpeer_app.so'
+          ls -lh "$apk"
+          sha256sum "$apk"
       - uses: actions/upload-artifact@v4
         with:
           name: LanPeer-Android-arm64-development

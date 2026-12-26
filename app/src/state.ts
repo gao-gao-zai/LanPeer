@@ -2,6 +2,7 @@ import {invoke, isTauri} from '@tauri-apps/api/core';
 import {create} from 'zustand';
 import type {Snapshot,Discovery,MessageView} from './types';
 export const native = isTauri();
+export const android = native && /Android/i.test(navigator.userAgent);
 export async function call<T>(command:string,args?:Record<string,unknown>){if(!native)throw new Error('请在 LanPeer 桌面或 Android 应用中使用');return invoke<T>(command,args)}
 export const empty:Snapshot={id:'',port:45455,settings:{name:'我的设备',autoReceive:true,maxReceiveBytes:8*1024**3},peers:[],groups:[],conversations:[],offers:[],outbox:[]};
 type Data={snapshot:Snapshot;nearby:Discovery[];discoveryError:string|null;error:string|null;refresh:()=>Promise<void>;refreshDevices:()=>Promise<void>};

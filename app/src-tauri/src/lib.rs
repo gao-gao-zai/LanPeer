@@ -3,6 +3,63 @@ use std::path::PathBuf;
 use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
 type ApiResult<T> = Result<T, String>;
+#[cfg(target_os = "android")]
+mod documents {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+    use std::os::fd::FromRawFd;
+    struct AndroidDocuments(tauri::plugin::PluginHandle<tauri::Wry>);
+    #[derive(Serialize)]
+    struct DocumentArgs<'a> {
+        uri: &'a str,
+    }
+    #[derive(Deserialize)]
+    struct Opened {
+        fd: i32,
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct Created {
+        fd: i32,
+    }
+    pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+        tauri::plugin::Builder::new("lanpeer-documents")
+            .setup(|app, api| {
+                let handle =
+                    api.register_android_plugin("com.gaozai.lanpeer", "LanPeerDocumentsPlugin")?;
+                app.manage(AndroidDocuments(handle));
+                Ok(())
+            })
+            .build()
+    }
+    pub async fn open(app: tauri::AppHandle, uri: String) -> ApiResult<(String, std::fs::File)> {
+        let opened: Opened = app
+            .state::<AndroidDocuments>()
+            .0
+            .run_mobile_plugin_async("openDocument", DocumentArgs { uri: &uri })
+            .await
+            .map_err(err)?;
+        if opened.fd < 0 {
+            return Err("文档描述符无效".into());
+        }
+        // Kotlin detachFd transfers ownership to this process; File owns/closes it.
+        let file = unsafe { std::fs::File::from_raw_fd(opened.fd) };
+        Ok((opened.name, file))
+    }
+    pub async fn create(app: tauri::AppHandle, uri: String) -> ApiResult<std::fs::File> {
+        let created: Created = app
+            .state::<AndroidDocuments>()
+            .0
+            .run_mobile_plugin_async("saveDocument", DocumentArgs { uri: &uri })
+            .await
+            .map_err(err)?;
+        if created.fd < 0 {
+            return Err("保存描述符无效".into());
+        }
+        Ok(unsafe { std::fs::File::from_raw_fd(created.fd) })
+    }
+}
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -72,15 +129,23 @@ fn send_text(node: State<'_, Node>, conversation: String, text: String) -> ApiRe
 }
 #[tauri::command]
 async fn send_file(
+    _app: tauri::AppHandle,
     node: State<'_, Node>,
     conversation: String,
     path: String,
     keep_copy: bool,
 ) -> ApiResult<String> {
     if path.starts_with("content://") {
-        return Err(
-            "当前版本尚不能读取 Android 文档提供器 URI；需要 Android 原生文档导入适配。".into(),
-        );
+        #[cfg(target_os = "android")]
+        {
+            let (name, file) = documents::open(_app, path).await?;
+            return node
+                .send_reader(&conversation, name, file)
+                .await
+                .map_err(err);
+        }
+        #[cfg(not(target_os = "android"))]
+        return Err("系统文档 URI 仅支持 Android。".into());
     }
     node.send_file(&conversation, PathBuf::from(path), keep_copy)
         .await
@@ -137,9 +202,20 @@ fn open_attachment(
         .map_err(err)
 }
 #[tauri::command]
-async fn save_attachment(node: State<'_, Node>, id: String, path: String) -> ApiResult<()> {
+async fn save_attachment(
+    _app: tauri::AppHandle,
+    node: State<'_, Node>,
+    id: String,
+    path: String,
+) -> ApiResult<()> {
     if path.starts_with("content://") {
-        return Err("Android 文档保存适配尚未完成。".into());
+        #[cfg(target_os = "android")]
+        {
+            let file = documents::create(_app, path).await?;
+            return node.save_to_writer(&id, file).await.map_err(err);
+        }
+        #[cfg(not(target_os = "android"))]
+        return Err("系统文档 URI 仅支持 Android。".into());
     }
     node.save_as(&id, PathBuf::from(path)).await.map_err(err)
 }
@@ -156,9 +232,12 @@ async fn export_backup(node: State<'_, Node>, path: String) -> ApiResult<()> {
 }
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_opener::init());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(documents::init());
+    builder
         .setup(|app| {
             let root = app.path().app_data_dir()?.join("lanpeer");
             let node = tauri::async_runtime::block_on(Node::start(root, Config::default()))?;

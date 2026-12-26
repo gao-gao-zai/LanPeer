@@ -31,9 +31,10 @@ Install JDK 17, Android SDK/NDK and Rust Android targets, export ANDROID_HOME/ND
 cd app
 npm ci
 npm run tauri android init -- --ci
+cd .. && python scripts/android-manifest.py && cd app
 npm run tauri android build -- --debug --apk --target aarch64 --ci
 ```
-For a development build, check generated manifest includes INTERNET and network-state permissions. Foreground Android file picker may provide content URIs; import/export and system share require native adaptation. Android background service is not implemented; network delivery cannot be guaranteed with process suspended. Debug APK is a test artifact.
+For a development build, check generated manifest includes INTERNET and network-state permissions. The native Android adapter queries the user-selected URI for its original display name and streams the detached ContentResolver descriptor directly in Rust. Android imports always retain a private copy; ordinary document save-as streams to the system-selected destination. Folder tree URIs, Android backup export and system share still require native adaptation. Actual picker/provider permissions need real-device acceptance. Android background service is not implemented; network delivery cannot be guaranteed with process suspended. Debug APK is a test artifact. CI checks its signature and ABI, but its debug certificate may differ between runner instances. Before relying on stored history, choose a stable long-term Android signing and migration workflow; do not assume an ephemeral debug build can update over another one.
 
 ## Manual two-device acceptance checklist
 1. No Internet route; keep shared Wi-Fi. Launch both apps, exchange pairing codes securely, independently compare complete fingerprints on each device. Verify stranger not accepted without reciprocal trust.
