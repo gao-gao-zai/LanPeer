@@ -1,0 +1,1147 @@
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use rustls::{
+    pki_types::ServerName, server::WebPkiClientVerifier, ClientConfig, RootCertStore, ServerConfig,
+};
+use serde::{Deserialize, Serialize};
+#[allow(deprecated)]
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+use crate::{
+    identity::{
+        fingerprint, local_ip, parse_address, parse_pair_code, valid_name, verify_group, Identity,
+    },
+    protocol::{self as p, envelope::Payload, Ack, Delivery, FileChunk, GroupManifest, Message},
+    store::{self, MessageView, Peer, Queued, Settings, Snapshot, Store},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::Read,
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::{watch, Semaphore},
+    time::{sleep, timeout},
+};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use uuid::Uuid;
+const DISCOVERY_PORT: u16 = 45454;
+pub const CHAT_PORT: u16 = 45455;
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub bind: SocketAddr,
+    pub discovery: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), CHAT_PORT),
+            discovery: true,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Discovery {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairPreview {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+}
+#[derive(Serialize, Deserialize)]
+struct Beacon {
+    v: u32,
+    id: String,
+    name: String,
+    port: u16,
+}
+#[derive(Clone)]
+pub struct Node {
+    inner: Arc<Inner>,
+}
+struct Inner {
+    identity: Identity,
+    store: Mutex<Store>,
+    root: PathBuf,
+    addr: SocketAddr,
+    discovered: Mutex<HashMap<String, (Discovery, Instant)>>,
+    mdns: Mutex<HashMap<String, Discovery>>,
+    receiving: Mutex<HashSet<String>>,
+    stop: watch::Sender<bool>,
+    discovery_error: Mutex<Option<String>>,
+}
+impl Node {
+    pub async fn start(root: impl AsRef<Path>, config: Config) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        fs::create_dir_all(&root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        }
+        fs::create_dir_all(root.join("files"))?;
+        fs::create_dir_all(root.join("partials"))?;
+        let identity = Identity::load_or_create(&root)?;
+        let store = Store::open(&root.join("lanpeer.sqlite"))?;
+        let listener = TcpListener::bind(config.bind)
+            .await
+            .context("cannot bind messaging port")?;
+        let addr = listener.local_addr()?;
+        let (stop, _) = watch::channel(false);
+        let node = Self {
+            inner: Arc::new(Inner {
+                identity,
+                store: Mutex::new(store),
+                root,
+                addr,
+                discovered: Mutex::new(HashMap::new()),
+                mdns: Mutex::new(HashMap::new()),
+                receiving: Mutex::new(HashSet::new()),
+                stop,
+                discovery_error: Mutex::new(None),
+            }),
+        };
+        let server = node.clone();
+        tokio::spawn(async move {
+            server.serve(listener).await;
+        });
+        // One durable worker preserves chronological order; parallel workers can be added
+        // after per-peer strict sequencing and throughput acceptance are defined.
+        let sender = node.clone();
+        tokio::spawn(async move {
+            sender.run_outbox().await;
+        });
+        if config.discovery {
+            match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT)).await {
+                Ok(sock) => {
+                    if sock.set_broadcast(true).is_ok() {
+                        let n = node.clone();
+                        tokio::spawn(async move {
+                            n.discover(sock).await;
+                        });
+                    } else {
+                        *node.inner.discovery_error.lock().unwrap() =
+                            Some(String::from("UDP broadcast unavailable"));
+                    }
+                }
+                Err(e) => {
+                    *node.inner.discovery_error.lock().unwrap() =
+                        Some(format!("UDP discovery unavailable: {e}"));
+                }
+            };
+            let n = node.clone();
+            tokio::spawn(async move {
+                if let Err(e) = n.discover_mdns().await {
+                    let mut error = n.inner.discovery_error.lock().unwrap();
+                    *error = Some(format!(
+                        "{}mDNS discovery unavailable: {e}",
+                        error.as_ref().map(|s| format!("{s}; ")).unwrap_or_default()
+                    ));
+                }
+            });
+        }
+        Ok(node)
+    }
+    fn store(&self) -> Result<MutexGuard<'_, Store>> {
+        self.inner
+            .store
+            .lock()
+            .map_err(|_| anyhow!("local database unavailable"))
+    }
+    pub fn address(&self) -> SocketAddr {
+        self.inner.addr
+    }
+    pub fn id(&self) -> &str {
+        &self.inner.identity.id
+    }
+    pub fn stop(&self) {
+        self.inner.stop.send_replace(true);
+    }
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        self.store()?.snapshot(self.id(), self.address().port())
+    }
+    pub fn settings(&self, s: Settings) -> Result<()> {
+        self.store()?.set_settings(&s)
+    }
+    pub fn pair_code(&self) -> Result<String> {
+        self.inner
+            .identity
+            .pair_code(&self.store()?.settings()?.name, self.address().port())
+    }
+    pub fn pairing_preview(&self, code: &str, ip: &str) -> Result<PairPreview> {
+        let (card, _) = parse_pair_code(code)?;
+        ensure!(card.id != self.id(), "cannot pair this device with itself");
+        Ok(PairPreview {
+            id: card.id,
+            name: card.name,
+            address: parse_address(ip, card.port)?.to_string(),
+        })
+    }
+    // This action is reserved for explicit local fingerprint confirmation in the UI.
+    pub fn confirm_pair(&self, code: &str, ip: &str, confirmed_id: &str) -> Result<Peer> {
+        let preview = self.pairing_preview(code, ip)?;
+        ensure!(preview.id == confirmed_id, "fingerprint was not confirmed");
+        let (_, cert) = parse_pair_code(code)?;
+        let peer = Peer {
+            id: preview.id,
+            name: preview.name,
+            address: preview.address,
+            trusted: true,
+        };
+        self.store()?.add_peer(&peer, &cert)?;
+        Ok(peer)
+    }
+    pub fn revoke_peer(&self, id: &str) -> Result<()> {
+        self.store()?.revoke_peer(id)
+    }
+    pub fn update_peer_ip(&self, id: &str, ip: &str, port: u16) -> Result<()> {
+        let addr = parse_address(ip, port)?;
+        let db = self.store()?;
+        ensure!(db.cert(id)?.is_some(), "unknown or revoked peer");
+        db.set_address(id, &addr.to_string())
+    }
+    pub fn discoveries(&self) -> Vec<Discovery> {
+        let mut d = self.inner.discovered.lock().unwrap();
+        d.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(20));
+        let mut list: Vec<_> = d.values().map(|(p, _)| p.clone()).collect();
+        for p in self.inner.mdns.lock().unwrap().values() {
+            if !list.iter().any(|known| known.id == p.id) {
+                list.push(p.clone());
+            }
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+    pub fn discovery_error(&self) -> Option<String> {
+        self.inner.discovery_error.lock().unwrap().clone()
+    }
+    pub fn local_addresses(&self) -> Vec<String> {
+        let mut addresses = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|iface| {
+                let ip = iface.ip();
+                (ip.is_ipv4() && !iface.is_loopback() && local_ip(ip)).then(|| ip.to_string())
+            })
+            .collect::<Vec<_>>();
+        addresses.sort();
+        addresses.dedup();
+        addresses
+    }
+    async fn discover_mdns(&self) -> Result<()> {
+        use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+        const SERVICE: &str = "_lanpeer._tcp.local.";
+        let daemon = ServiceDaemon::new()?;
+        struct Shutdown(ServiceDaemon);
+        impl Drop for Shutdown {
+            fn drop(&mut self) {
+                let _ = self.0.shutdown();
+            }
+        }
+        let _guard = Shutdown(daemon.clone());
+        let addresses = self.local_addresses().join(",");
+        let settings = self.store()?.settings()?;
+        let props = [
+            ("id", self.id().to_owned()),
+            ("name", settings.name),
+            ("v", p::VERSION.to_string()),
+        ];
+        let instance = format!("lp-{}", &self.id()[..24]);
+        if !addresses.is_empty() {
+            let info = ServiceInfo::new(
+                SERVICE,
+                &instance,
+                &format!("{instance}.local."),
+                addresses,
+                self.address().port(),
+                &props[..],
+            )?;
+            daemon.register(info)?;
+        }
+        let events = daemon.browse(SERVICE)?;
+        let mut stop = self.inner.stop.subscribe();
+        loop {
+            if *stop.borrow() {
+                return Ok(());
+            }
+            tokio::select! {
+                _=stop.changed()=>{},
+                e=events.recv_async()=>match e?{
+                    ServiceEvent::ServiceResolved(info)=>{
+                        let id=info.get_property_val_str("id").unwrap_or("");
+                        let name=info.get_property_val_str("name").unwrap_or("");
+                        if id==self.id()||!p::valid_id(id)||!valid_name(name)||info.get_property_val_str("v")!=Some("1")||info.get_port()==0{continue}
+                        if let Some(ip)=info.get_addresses().iter().find(|ip|ip.is_ipv4()&&local_ip(**ip)){
+                            let mut entries=self.inner.mdns.lock().unwrap();
+                            if entries.len()<128||entries.contains_key(info.get_fullname()){
+                                entries.insert(info.get_fullname().to_owned(),Discovery{id:id.into(),name:name.into(),address:ip.to_string(),port:info.get_port()});
+                            }
+                        }
+                    },
+                    ServiceEvent::ServiceRemoved(_,fullname)=>{self.inner.mdns.lock().unwrap().remove(&fullname);},
+                    _=>{}
+                }
+            }
+        }
+    }
+    async fn discover(&self, socket: UdpSocket) {
+        let mut stop = self.inner.stop.subscribe();
+        let mut tick = tokio::time::interval(Duration::from_secs(4));
+        let mut buf = [0u8; 1500];
+        loop {
+            if *stop.borrow() {
+                return;
+            }
+            tokio::select! {
+                _=stop.changed()=>{if *stop.borrow(){return}}
+                _=tick.tick()=>{
+                    if let Ok(settings)=self.store().and_then(|s|s.settings()){
+                        let b=Beacon{v:p::VERSION,id:self.id().to_owned(),name:settings.name,port:self.address().port()};
+                        if let Ok(data)=serde_json::to_vec(&b){let _=socket.send_to(&data,(Ipv4Addr::BROADCAST,DISCOVERY_PORT)).await;}
+                    }
+                }
+                packet=socket.recv_from(&mut buf)=>{
+                    if let Ok((size,source))=packet{
+                        if !local_ip(source.ip())||size>=buf.len(){continue}
+                        if let Ok(b)=serde_json::from_slice::<Beacon>(&buf[..size]){
+                            if b.v!=p::VERSION||b.id==self.id()||!p::valid_id(&b.id)||!valid_name(&b.name)||b.port==0{continue}
+                            let mut d=self.inner.discovered.lock().unwrap();
+                            d.retain(|_,(_,t)|t.elapsed()<Duration::from_secs(20));
+                            if d.len()<128||d.contains_key(&b.id){d.insert(b.id.clone(),(Discovery{id:b.id,name:b.name,address:source.ip().to_string(),port:b.port},Instant::now()));}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pub fn create_group(&self, title: &str, mut members: Vec<String>) -> Result<String> {
+        let mut db = self.store()?;
+        members.push(self.id().to_owned());
+        members.sort();
+        members.dedup();
+        ensure!(
+            members
+                .iter()
+                .all(|id| id == self.id() || db.cert(id).ok().flatten().is_some()),
+            "pair every group member first"
+        );
+        let mut g = GroupManifest {
+            id: Uuid::new_v4().to_string(),
+            owner: self.id().into(),
+            title: title.trim().into(),
+            members,
+            epoch: 1,
+            signature: Vec::new(),
+        };
+        self.inner.identity.sign_group(&mut g)?;
+        g.validate()?;
+        db.add_group_and_queue(&g, self.id(), &p::wrap(Payload::GroupInvite(g.clone())))?;
+        Ok(g.id)
+    }
+    fn accept_group(&self, g: &GroupManifest, authenticated_peer: &str) -> Result<()> {
+        g.validate()?;
+        ensure!(
+            g.members.iter().any(|m| m == self.id())
+                && g.members.iter().any(|m| m == authenticated_peer),
+            "device is not a group member"
+        );
+        let db = self.store()?;
+        for member in &g.members {
+            if member != self.id() {
+                ensure!(db.cert(member)?.is_some(), "pair every group member first");
+            }
+        }
+        let cert = if g.owner == self.id() {
+            self.inner.identity.cert.clone()
+        } else {
+            db.cert(&g.owner)?.context("unknown group owner")?
+        };
+        verify_group(g, &cert)?;
+        db.put_group(g)
+    }
+    fn recipients(&self, conversation: &str) -> Result<(Option<GroupManifest>, Vec<String>)> {
+        let db = self.store()?;
+        if let Some(g) = db.group(conversation)? {
+            let peers: Vec<String> = g
+                .members
+                .iter()
+                .filter(|m| m.as_str() != self.id())
+                .cloned()
+                .collect();
+            for peer in &peers {
+                ensure!(
+                    db.cert(peer)?.is_some(),
+                    "group member is not trusted; re-pair before sending"
+                );
+            }
+            Ok((Some(g), peers))
+        } else {
+            ensure!(
+                db.cert(conversation)?.is_some(),
+                "unknown or revoked recipient"
+            );
+            Ok((None, vec![conversation.into()]))
+        }
+    }
+    pub fn send_text(&self, conversation: &str, text: &str) -> Result<String> {
+        let m = Message {
+            id: Uuid::new_v4().to_string(),
+            sender: self.id().into(),
+            group_id: String::new(),
+            sent_at: store::now(),
+            text: text.into(),
+            filename: String::new(),
+            file_size: 0,
+            file_hash: String::new(),
+            folder_archive: false,
+        };
+        self.enqueue(conversation, m, None, false)
+    }
+    fn enqueue(
+        &self,
+        conversation: &str,
+        mut msg: Message,
+        path: Option<PathBuf>,
+        owned: bool,
+    ) -> Result<String> {
+        let (group, peers) = self.recipients(conversation)?;
+        msg.group_id = group.as_ref().map(|g| g.id.clone()).unwrap_or_default();
+        msg.validate()?;
+        let env = p::wrap(Payload::Delivery(Delivery {
+            message: Some(msg.clone()),
+            group,
+        }));
+        self.store()?.put_outgoing(
+            &msg,
+            conversation,
+            path.as_ref().and_then(|p| p.to_str()),
+            owned,
+            &env,
+            &peers,
+        )?;
+        Ok(msg.id)
+    }
+    pub async fn send_file(
+        &self,
+        conversation: &str,
+        path: PathBuf,
+        keep_copy: bool,
+    ) -> Result<String> {
+        self.recipients(conversation)?;
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "symbolic links are not supported"
+        );
+        ensure!(
+            meta.is_file() || meta.is_dir(),
+            "select a regular file or folder"
+        );
+        let dir = meta.is_dir();
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid filename")?;
+        let filename = if dir {
+            format!("{filename}.zip")
+        } else {
+            filename.to_owned()
+        };
+        ensure!(p::safe_filename(&filename), "filename is not portable");
+        let id = Uuid::new_v4().to_string();
+        let owned_dir = self.inner.root.join("files").join(&id);
+        let dest = owned_dir.join(&filename);
+        let owned = keep_copy || dir;
+        let (stored, size, hash) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let result = (|| -> Result<_> {
+                if owned {
+                    fs::create_dir(&owned_dir)?;
+                    if dir {
+                        archive_folder(&path, &dest)?;
+                    } else {
+                        copy_bounded(&path, &dest)?;
+                    }
+                    let (size, hash) = hash_file(&dest)?;
+                    Ok((dest, size, hash))
+                } else {
+                    let path = fs::canonicalize(path)?;
+                    let (size, hash) = hash_file(&path)?;
+                    Ok((path, size, hash))
+                }
+            })();
+            if result.is_err() && owned {
+                let _ = fs::remove_dir_all(&owned_dir);
+            }
+            result
+        })
+        .await??;
+        let m = Message {
+            id,
+            sender: self.id().into(),
+            group_id: String::new(),
+            sent_at: store::now(),
+            text: String::new(),
+            filename,
+            file_size: size,
+            file_hash: hash,
+            folder_archive: dir,
+        };
+        let result = self.enqueue(conversation, m, Some(stored.clone()), owned);
+        if result.is_err() && owned {
+            if let Some(parent) = stored.parent() {
+                let _ = fs::remove_dir_all(parent);
+            }
+        }
+        result
+    }
+    pub async fn send_pasted(
+        &self,
+        conversation: &str,
+        name: String,
+        bytes: Vec<u8>,
+    ) -> Result<String> {
+        ensure!(
+            p::safe_filename(&name) && bytes.len() <= 16 * 1024 * 1024,
+            "clipboard attachment invalid or too large"
+        );
+        self.recipients(conversation)?;
+        let id = Uuid::new_v4().to_string();
+        let dir = self.inner.root.join("files").join(&id);
+        let path = dir.join(&name);
+        let output = path.clone();
+        let len = bytes.len() as u64;
+        let hash = tokio::task::spawn_blocking(move || -> Result<String> {
+            fs::create_dir(&dir)?;
+            let result = (|| -> Result<String> {
+                fs::write(&output, &bytes)?;
+                fs::File::open(&output)?.sync_all()?;
+                Ok(blake3::hash(&bytes).to_hex().to_string())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+            result
+        })
+        .await??;
+        let m = Message {
+            id,
+            sender: self.id().into(),
+            group_id: String::new(),
+            sent_at: store::now(),
+            text: String::new(),
+            filename: name,
+            file_size: len,
+            file_hash: hash,
+            folder_archive: false,
+        };
+        let result = self.enqueue(conversation, m, Some(path.clone()), true);
+        if result.is_err() {
+            if let Some(parent) = path.parent() {
+                let _ = fs::remove_dir_all(parent);
+            }
+        }
+        result
+    }
+    pub fn history(
+        &self,
+        conversation: &str,
+        before: Option<i64>,
+        limit: usize,
+        query: &str,
+    ) -> Result<Vec<MessageView>> {
+        ensure!(query.len() <= 256, "search query too long");
+        self.store()?.messages(conversation, before, limit, query)
+    }
+    pub fn control_transfer(&self, id: &str, peer: &str, action: &str) -> Result<()> {
+        self.store()?.control(id, peer, action)
+    }
+    pub fn decide_offer(&self, id: &str, approve: bool) -> Result<()> {
+        self.store()?.offer_set(id, approve)
+    }
+    pub fn local_file(&self, id: &str) -> Result<PathBuf> {
+        let item = self
+            .store()?
+            .find_message(id)?
+            .context("message not found")?;
+        let path = PathBuf::from(item.local_file.context("message has no attachment")?);
+        ensure!(path.is_file(), "the local attachment is missing");
+        Ok(path)
+    }
+    pub async fn save_as(&self, id: &str, path: PathBuf) -> Result<()> {
+        let source = self.local_file(id)?;
+        tokio::task::spawn_blocking(move || copy_bounded(&source, &path)).await??;
+        Ok(())
+    }
+    pub fn delete_message(&self, id: &str, delete_owned_file: bool) -> Result<()> {
+        let item = self.store()?.delete_message(id)?;
+        if let Some(item) = item {
+            if delete_owned_file && item.owned {
+                if let Some(path) = item.local_file {
+                    let path = PathBuf::from(path);
+                    ensure!(
+                        path.starts_with(self.inner.root.join("files")),
+                        "managed path invalid"
+                    );
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    };
+                    if let Some(dir) = path.parent() {
+                        let _ = fs::remove_dir(dir);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub async fn export_backup(&self, destination: PathBuf) -> Result<()> {
+        let node = self.clone();
+        tokio::task::spawn_blocking(move||->Result<()>{
+            // Export to a new directory; identities/keys and external referenced files are deliberately excluded.
+            let target_parent=fs::canonicalize(destination.parent().context("invalid backup path")?)?;
+            ensure!(!target_parent.starts_with(fs::canonicalize(&node.inner.root)?),"backup must be outside the running application storage");
+            fs::create_dir(&destination)?;
+            let r=(||->Result<()>{
+                let paths={let db=node.store()?;db.backup_db(&destination.join("history.sqlite"))?;db.backup_paths()?};
+                fs::write(destination.join("manifest.json"),serde_json::to_vec_pretty(&serde_json::json!({"version":1,"deviceId":node.id(),"containsPrivateKey":false}))?)?;
+                let files=destination.join("files");fs::create_dir(&files)?;
+                let src=node.inner.root.join("files");
+                for path in paths {
+                    let relative=path.strip_prefix(&src)?;
+                    ensure!(fs::symlink_metadata(&path)?.is_file(),"backup attachment is missing or invalid");
+                    let to=files.join(relative);fs::create_dir_all(to.parent().context("backup path invalid")?)?;copy_bounded(&path,&to)?;
+                } Ok(())
+            })();
+            if r.is_err(){let _=fs::remove_dir_all(&destination);}r
+        }).await??;
+        Ok(())
+    }
+    fn server_config(&self) -> Result<ServerConfig> {
+        let certs = self.store()?.certs()?;
+        ensure!(!certs.is_empty(), "no trusted devices");
+        let mut roots = RootCertStore::empty();
+        for cert in certs {
+            roots.add(cert.into())?;
+        }
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), tls_provider()).build()?;
+        let config = ServerConfig::builder_with_provider(tls_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![self.inner.identity.certificate()],
+                self.inner.identity.private_key(),
+            )?;
+        Ok(config)
+    }
+    fn client_config(&self, peer: &str) -> Result<ClientConfig> {
+        let cert = self.store()?.cert(peer)?.context("unknown peer")?;
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.into())?;
+        let config = ClientConfig::builder_with_provider(tls_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                vec![self.inner.identity.certificate()],
+                self.inner.identity.private_key(),
+            )?;
+        Ok(config)
+    }
+    async fn serve(&self, listener: TcpListener) {
+        let sem = Arc::new(Semaphore::new(8));
+        let mut stop = self.inner.stop.subscribe();
+        loop {
+            if *stop.borrow() {
+                return;
+            }
+            tokio::select! {
+                _=stop.changed()=>{if *stop.borrow(){return}}
+                accept=listener.accept()=>{if let Ok((stream,source))=accept{
+                    if !local_ip(source.ip()){continue}
+                    let Ok(permit)=sem.clone().try_acquire_owned() else {continue};
+                    let node=self.clone();tokio::spawn(async move{
+                        let _permit=permit;let _=node.handle_connection(stream).await;
+                    });
+                }}
+            }
+        }
+    }
+    async fn handle_connection(&self, stream: TcpStream) -> Result<()> {
+        let acceptor = TlsAcceptor::from(Arc::new(self.server_config()?));
+        let mut stream = timeout(Duration::from_secs(7), acceptor.accept(stream)).await??;
+        let cert = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .context("no peer certificate")?;
+        let peer = fingerprint(cert.as_ref());
+        ensure!(
+            self.store()?
+                .cert(&peer)?
+                .is_some_and(|expected| expected == cert.as_ref()),
+            "untrusted client fingerprint"
+        );
+        let env = p::read_frame(&mut stream).await?;
+        match env.payload.context("empty payload")? {
+            Payload::GroupInvite(g) => {
+                match self.accept_group(&g, &peer) {
+                    Ok(()) => p::write_frame(&mut stream, &p::ack(p::ACK_DONE, 0, "")).await?,
+                    Err(_) => {
+                        p::write_frame(
+                            &mut stream,
+                            &p::ack(
+                                p::ACK_PENDING,
+                                0,
+                                "group membership unavailable; pair every member",
+                            ),
+                        )
+                        .await?
+                    }
+                };
+            }
+            Payload::Delivery(delivery) => {
+                let m = delivery.message.context("missing message")?;
+                m.validate()?;
+                ensure!(
+                    m.sender == peer && self.store()?.cert(&peer)?.is_some(),
+                    "sender does not match a trusted TLS identity"
+                );
+                let conversation = if m.group_id.is_empty() {
+                    ensure!(delivery.group.is_none(), "unexpected group manifest");
+                    peer.clone()
+                } else {
+                    let g = delivery.group.context("group manifest required")?;
+                    ensure!(g.id == m.group_id, "group id mismatch");
+                    if self.accept_group(&g, &peer).is_err() {
+                        p::write_frame(
+                            &mut stream,
+                            &p::ack(
+                                p::ACK_PENDING,
+                                0,
+                                "group membership unavailable; pair every member",
+                            ),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    g.id
+                };
+                if self.store()?.existing(&m, &conversation)? {
+                    p::write_frame(&mut stream, &p::ack(p::ACK_DONE, m.file_size, "")).await?;
+                    return Ok(());
+                }
+                if !m.is_file() {
+                    self.store()?.put_incoming(&m, &conversation, None)?;
+                    p::write_frame(&mut stream, &p::ack(p::ACK_DONE, 0, "")).await?;
+                } else {
+                    self.receive_file(&mut stream, &m, &conversation).await?;
+                }
+            }
+            _ => bail!("unexpected first frame"),
+        }
+        Ok(())
+    }
+    async fn receive_file<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        io: &mut T,
+        m: &Message,
+        conversation: &str,
+    ) -> Result<()> {
+        let setting = self.store()?.settings()?;
+        if m.file_size > setting.max_receive_bytes {
+            p::write_frame(
+                io,
+                &p::ack(p::ACK_REJECTED, 0, "file exceeds receiver size limit"),
+            )
+            .await?;
+            return Ok(());
+        }
+        let status = self.store()?.offer(m, setting.auto_receive)?;
+        if status == "pending" {
+            p::write_frame(io, &p::ack(p::ACK_PENDING, 0, "awaiting receiver approval")).await?;
+            return Ok(());
+        }
+        if status == "declined" {
+            p::write_frame(io, &p::ack(p::ACK_REJECTED, 0, "receiver declined")).await?;
+            return Ok(());
+        }
+        {
+            let mut busy = self.inner.receiving.lock().unwrap();
+            ensure!(busy.insert(m.id.clone()), "transfer already active");
+        }
+        let _guard = ReceivingGuard {
+            node: self.clone(),
+            id: m.id.clone(),
+        };
+        let partial = self
+            .inner
+            .root
+            .join("partials")
+            .join(format!("{}.part", m.id));
+        let dest_dir = self.inner.root.join("files").join(&m.id);
+        let dest = dest_dir.join(&m.filename);
+        if dest.exists() {
+            let path = dest.clone();
+            let (size, hash) = tokio::task::spawn_blocking(move || hash_file(&path)).await??;
+            ensure!(
+                size == m.file_size && hash == m.file_hash,
+                "existing stored file differs"
+            );
+            self.store()?.put_incoming(m, conversation, dest.to_str())?;
+            p::write_frame(io, &p::ack(p::ACK_DONE, size, "")).await?;
+            return Ok(());
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&partial)
+            .await?;
+        let mut offset = file.metadata().await?.len();
+        if offset > m.file_size {
+            file.set_len(0).await?;
+            offset = 0;
+        }
+        let available = fs2::available_space(&self.inner.root)?;
+        if m.file_size - offset > available.saturating_sub(128 * 1024 * 1024) {
+            p::write_frame(
+                io,
+                &p::ack(p::ACK_PENDING, offset, "receiver disk space insufficient"),
+            )
+            .await?;
+            return Ok(());
+        }
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        p::write_frame(io, &p::ack(p::ACK_READY, offset, "")).await?;
+        let mut last_report = Instant::now();
+        let mut last_sync = offset;
+        while offset < m.file_size {
+            if *self.inner.stop.borrow() {
+                bail!("node stopped")
+            }
+            ensure!(
+                self.store()?.cert(&m.sender)?.is_some(),
+                "sender trust revoked"
+            );
+            let frame = p::read_frame(io).await?;
+            let Some(Payload::Chunk(chunk)) = frame.payload else {
+                bail!("expected file chunk")
+            };
+            let len = chunk.data.len() as u64;
+            ensure!(
+                chunk.offset == offset
+                    && len > 0
+                    && len <= p::CHUNK as u64
+                    && len <= m.file_size - offset,
+                "invalid chunk range"
+            );
+            ensure!(
+                fs2::available_space(&self.inner.root)?.saturating_sub(128 * 1024 * 1024) >= len,
+                "disk space safety reserve reached"
+            );
+            file.write_all(&chunk.data).await?;
+            offset += len;
+            if offset - last_sync >= 8 * 1024 * 1024 {
+                file.sync_data().await?;
+                last_sync = offset;
+            }
+            if offset == m.file_size || last_report.elapsed() >= Duration::from_millis(150) {
+                self.store()?.progress_in(&m.id, offset)?;
+                last_report = Instant::now();
+            }
+        }
+        file.sync_all().await?;
+        drop(file);
+        ensure!(
+            self.store()?.cert(&m.sender)?.is_some(),
+            "sender trust revoked"
+        );
+        let path = partial.clone();
+        let (_, hash) = tokio::task::spawn_blocking(move || hash_file(&path)).await??;
+        if hash != m.file_hash {
+            tokio::fs::remove_file(&partial).await?;
+            self.store()?.progress_in(&m.id, 0)?;
+            p::write_frame(
+                io,
+                &p::ack(p::ACK_REJECTED, 0, "content hash mismatch; retry manually"),
+            )
+            .await?;
+            return Ok(());
+        }
+        tokio::fs::create_dir_all(&dest_dir).await?;
+        tokio::fs::rename(&partial, &dest).await?;
+        self.store()?.put_incoming(m, conversation, dest.to_str())?;
+        p::write_frame(io, &p::ack(p::ACK_DONE, offset, "")).await?;
+        Ok(())
+    }
+    async fn run_outbox(&self) {
+        let mut stop = self.inner.stop.subscribe();
+        loop {
+            if *stop.borrow() {
+                return;
+            }
+            let q = self.store().and_then(|db| db.next());
+            if let Ok(Some(q)) = q {
+                let outcome = self.deliver(&q).await;
+                if let Ok(db) = self.store() {
+                    match outcome {
+                        Ok(a) if a.status == p::ACK_DONE => {
+                            let _ = db.finish(&q, "sent", "");
+                        }
+                        Ok(a) if a.status == p::ACK_REJECTED => {
+                            let _ = db.finish(&q, "rejected", &a.detail);
+                        }
+                        Ok(a) => {
+                            let _ = db.finish(&q, "queued", &a.detail);
+                        }
+                        Err(err) => {
+                            let _ = db.finish(&q, "queued", &err.to_string());
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {_=stop.changed()=>{},_=sleep(Duration::from_millis(300))=>{}}
+            }
+        }
+    }
+    async fn deliver(&self, q: &Queued) -> Result<Ack> {
+        let (address, config) = {
+            let peer = self.store()?.peer(&q.peer)?.context("peer not trusted")?;
+            let address: SocketAddr = peer.address.parse()?;
+            ensure!(local_ip(address.ip()), "refusing nonlocal peer");
+            (address, self.client_config(&q.peer)?)
+        };
+        let tcp = match timeout(Duration::from_secs(3), TcpStream::connect(address)).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                // Discovery hints alone never confer trust. TLS still pins the manually compared certificate.
+                let hint = self
+                    .discoveries()
+                    .into_iter()
+                    .find(|d| d.id == q.peer)
+                    .context("peer offline")?;
+                timeout(
+                    Duration::from_secs(3),
+                    TcpStream::connect(parse_address(&hint.address, hint.port)?),
+                )
+                .await??
+            }
+        };
+        let connector = TlsConnector::from(Arc::new(config));
+        let mut io = timeout(
+            Duration::from_secs(7),
+            connector.connect(ServerName::try_from("lanpeer.local")?, tcp),
+        )
+        .await??;
+        let cert = io
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .context("peer certificate unavailable")?;
+        ensure!(
+            fingerprint(cert.as_ref()) == q.peer,
+            "server certificate fingerprint mismatch"
+        );
+        p::write_frame(&mut io, &q.envelope).await?;
+        let first = read_ack(&mut io).await?;
+        if first.status != p::ACK_READY {
+            if first.status == p::ACK_DONE {
+                let expected = match &q.envelope.payload {
+                    Some(Payload::Delivery(d)) => {
+                        d.message.as_ref().map(|m| m.file_size).unwrap_or(0)
+                    }
+                    _ => 0,
+                };
+                ensure!(first.offset == expected, "acknowledged length mismatch");
+            }
+            return Ok(first);
+        }
+        let m = match &q.envelope.payload {
+            Some(Payload::Delivery(d)) => d.message.as_ref().context("missing file manifest")?,
+            _ => bail!("unexpected ready response"),
+        };
+        ensure!(
+            m.is_file() && first.offset <= m.file_size,
+            "receiver requested invalid resume offset"
+        );
+        let path = q.path.as_ref().context("outgoing file unavailable")?;
+        let mut file = tokio::fs::File::open(path).await?;
+        ensure!(
+            file.metadata().await?.len() == m.file_size,
+            "outgoing file size changed"
+        );
+        let mut offset = first.offset;
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        ensure!(
+            self.store()?.progress_out(&q.id, &q.peer, offset)?,
+            "transfer stopped"
+        );
+        let mut buf = vec![0u8; p::CHUNK];
+        let mut last_report = Instant::now();
+        while offset < m.file_size {
+            if *self.inner.stop.borrow() {
+                bail!("node stopped")
+            }
+            // Check cancellation/pause each chunk, but persist progress at ~6 Hz.
+            if !self.store()?.is_sending(&q.id, &q.peer)? {
+                bail!("transfer stopped")
+            }
+            let len = ((m.file_size - offset).min(p::CHUNK as u64)) as usize;
+            file.read_exact(&mut buf[..len]).await?;
+            p::write_frame(
+                &mut io,
+                &p::wrap(Payload::Chunk(FileChunk {
+                    offset,
+                    data: buf[..len].to_vec(),
+                })),
+            )
+            .await?;
+            offset += len as u64;
+            if last_report.elapsed() >= Duration::from_millis(150) || offset == m.file_size {
+                let _ = self.store()?.progress_out(&q.id, &q.peer, offset)?;
+                last_report = Instant::now();
+            }
+        }
+        let final_ack = read_ack(&mut io).await?;
+        ensure!(
+            final_ack.status != p::ACK_DONE || final_ack.offset == m.file_size,
+            "acknowledged length mismatch"
+        );
+        Ok(final_ack)
+    }
+}
+struct ReceivingGuard {
+    node: Node,
+    id: String,
+}
+impl Drop for ReceivingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.node.inner.receiving.lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+async fn read_ack<T: tokio::io::AsyncRead + Unpin>(stream: &mut T) -> Result<Ack> {
+    let e = p::read_frame(stream).await?;
+    if let Some(Payload::Ack(a)) = e.payload {
+        ensure!(
+            [p::ACK_READY, p::ACK_DONE, p::ACK_PENDING, p::ACK_REJECTED].contains(&a.status)
+                && a.detail.len() <= 512,
+            "invalid ack"
+        );
+        Ok(a)
+    } else {
+        bail!("expected delivery acknowledgement")
+    }
+}
+fn hash_file(path: &Path) -> Result<(u64, String)> {
+    let mut file = fs::File::open(path)?;
+    ensure!(file.metadata()?.is_file(), "not a regular file");
+    let mut h = blake3::Hasher::new();
+    let mut buf = [0u8; 256 * 1024];
+    let mut size = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        ensure!(size <= p::MAX_FILE, "file size exceeds hard limit");
+        h.update(&buf[..n]);
+    }
+    Ok((size, h.finalize().to_hex().to_string()))
+}
+fn copy_bounded(path: &Path, to: &Path) -> Result<()> {
+    let mut source = fs::File::open(path)?;
+    let meta = source.metadata()?;
+    ensure!(meta.is_file() && meta.len() <= p::MAX_FILE, "invalid file");
+    let mut dest = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(to)?;
+    let r = (|| {
+        let copied = std::io::copy(&mut source.by_ref().take(p::MAX_FILE + 1), &mut dest)?;
+        ensure!(copied <= p::MAX_FILE, "file exceeds hard limit");
+        dest.sync_all()?;
+        Ok(())
+    })();
+    if r.is_err() {
+        drop(dest);
+        let _ = fs::remove_file(to);
+    }
+    r
+}
+fn archive_folder(root: &Path, to: &Path) -> Result<()> {
+    let root = fs::canonicalize(root)?;
+    let parent = to.parent().context("invalid archive path")?;
+    ensure!(
+        !fs::canonicalize(parent)?.starts_with(&root),
+        "cannot archive a folder containing the application storage"
+    );
+    let mut zip = zip::ZipWriter::new(
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .read(true)
+            .open(to)?,
+    );
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .large_file(true);
+    let mut total = 0u64;
+    let mut count = 0usize;
+    for entry in walkdir::WalkDir::new(&root)
+        .follow_links(false)
+        .min_depth(1)
+    {
+        let e = entry?;
+        ensure!(
+            !e.file_type().is_symlink(),
+            "folders with symbolic links are unsupported"
+        );
+        count += 1;
+        ensure!(count <= 100_000, "too many folder entries");
+        let mut parts = Vec::new();
+        for part in e.path().strip_prefix(&root)?.components() {
+            let part = part.as_os_str().to_str().context("non UTF-8 path")?;
+            ensure!(p::safe_filename(part), "nonportable folder entry");
+            parts.push(part);
+        }
+        let name = parts.join("/");
+        if e.file_type().is_dir() {
+            zip.add_directory(format!("{name}/"), options)?;
+        } else if e.file_type().is_file() {
+            let mut f = fs::File::open(e.path())?;
+            let rest = p::MAX_FILE.saturating_sub(total);
+            ensure!(
+                f.metadata()?.len() <= rest,
+                "folder size exceeds hard limit"
+            );
+            zip.start_file(name, options)?;
+            let n = std::io::copy(&mut f.by_ref().take(rest + 1), &mut zip)?;
+            total = total.checked_add(n).context("size overflow")?;
+            ensure!(total <= p::MAX_FILE, "folder size exceeds hard limit");
+        } else {
+            bail!("folder contains nonregular item")
+        }
+    }
+    zip.finish()?.sync_all()?;
+    Ok(())
+}

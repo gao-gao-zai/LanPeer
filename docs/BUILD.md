@@ -1,0 +1,48 @@
+# Build and acceptance
+
+## Core (Linux, macOS, Windows Rust stable)
+```sh
+cargo test --locked -p lanpeer-core
+```
+The tests start actual independent loopback listeners and TLS clients, use separate device certificates and SQLite data directories, and cover reciprocal trust, offline retry/restart, creator-offline group delivery, file approval/offset resumption/byte equality, folder, pasted file, backup and trust revocation. A file-resumption test seeds a known valid durable prefix to exercise the real offset negotiation; this is not a measured real-device network-loss test.
+
+## UI
+```sh
+cd app
+npm ci
+npm run build
+npm run dev
+```
+Opening the Vite site in a browser displays a clearly labelled **UI preview**. Networking, stored messages and files require the native Tauri process. The frontend production build does not prove the native binary has built.
+
+## Windows 10/11 native
+Install Rust stable, Visual Studio Build Tools with C++ desktop workload + Windows SDK, Node 22+, WebView2, then:
+```sh
+cd app
+npm ci
+npm run tauri dev
+npm run tauri build -- --bundles nsis
+```
+No production code-signing has been configured. Default local TCP 45455, UDP 45454, mDNS UDP 5353. Allow only trusted private profiles in Windows firewall. Do not automatically open router ports. Native startup uses the local application data folder; do not delete it to change identities. Tray menu is explicit; full tray/background and OS-level notifications require platform acceptance.
+
+## Android native development
+Install JDK 17, Android SDK/NDK and Rust Android targets, export ANDROID_HOME/NDK_HOME:
+```sh
+cd app
+npm ci
+npm run tauri android init -- --ci
+npm run tauri android build -- --debug --apk --target aarch64 --ci
+```
+For a development build, check generated manifest includes INTERNET and network-state permissions. Foreground Android file picker may provide content URIs; import/export and system share require native adaptation. Android background service is not implemented; network delivery cannot be guaranteed with process suspended. Debug APK is a test artifact.
+
+## Manual two-device acceptance checklist
+1. No Internet route; keep shared Wi-Fi. Launch both apps, exchange pairing codes securely, independently compare complete fingerprints on each device. Verify stranger not accepted without reciprocal trust.
+2. Send text in both directions; close/relaunch recipient and check local history/search remains; send with peer offline then observe automatic acknowledgement only once reachable.
+3. Pair three devices with each other. Create group, close creator. Other two send; return creator and verify its offline copy. Verify per-recipient status.
+4. Send a large file, interrupt network, resume; compare BLAKE3, then delete the original and verify retained local copy if enabled. Test trusted auto-receive on/off, pause/cancel, disk safety.
+5. Drag file/clipboard/drop on desktop; open images/videos/attachment and save new path, ensure existing destination is not overwritten. Exercise long scrolling, themes, title bar, and screen resize.
+6. Revocation: existing messages remain readable; new authenticated data is rejected until reciprocal trust is re-established.
+7. Export backup on isolated data, verify manifest and attachment copies. **Restore not yet provided.**
+8. Test real Windows and Android separately. Validate background/lockscreen restrictions before advertising notifications or always-on delivery.
+
+Cloud environment for initial work lacked GTK/WebKit dev libraries, Windows toolchain, Android SDK/NDK, and physical devices. Core and browser bundle are locally testable; native builds and manual device acceptance are separate.

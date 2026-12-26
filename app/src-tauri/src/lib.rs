@@ -1,0 +1,229 @@
+use lanpeer_core::{Config, Node, Settings};
+use std::path::PathBuf;
+use tauri::{Manager, State};
+use tauri_plugin_opener::OpenerExt;
+type ApiResult<T> = Result<T, String>;
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+#[tauri::command]
+fn snapshot(node: State<'_, Node>) -> ApiResult<lanpeer_core::Snapshot> {
+    node.snapshot().map_err(err)
+}
+#[tauri::command]
+fn discoveries(node: State<'_, Node>) -> (Vec<lanpeer_core::Discovery>, Option<String>) {
+    (node.discoveries(), node.discovery_error())
+}
+#[tauri::command]
+fn local_addresses(node: State<'_, Node>) -> Vec<String> {
+    node.local_addresses()
+}
+#[tauri::command]
+fn revoke_peer(node: State<'_, Node>, id: String) -> ApiResult<()> {
+    node.revoke_peer(&id).map_err(err)
+}
+#[tauri::command]
+fn pairing_code(node: State<'_, Node>) -> ApiResult<String> {
+    node.pair_code().map_err(err)
+}
+#[tauri::command]
+fn pairing_preview(
+    node: State<'_, Node>,
+    code: String,
+    ip: String,
+) -> ApiResult<lanpeer_core::PairPreview> {
+    node.pairing_preview(&code, &ip).map_err(err)
+}
+#[tauri::command]
+fn confirm_pair(
+    node: State<'_, Node>,
+    code: String,
+    ip: String,
+    confirmed_id: String,
+) -> ApiResult<lanpeer_core::Peer> {
+    node.confirm_pair(&code, &ip, &confirmed_id).map_err(err)
+}
+#[tauri::command]
+fn update_peer_ip(node: State<'_, Node>, id: String, ip: String, port: u16) -> ApiResult<()> {
+    node.update_peer_ip(&id, &ip, port).map_err(err)
+}
+#[tauri::command]
+fn save_settings(node: State<'_, Node>, settings: Settings) -> ApiResult<()> {
+    node.settings(settings).map_err(err)
+}
+#[tauri::command]
+fn create_group(node: State<'_, Node>, title: String, members: Vec<String>) -> ApiResult<String> {
+    node.create_group(&title, members).map_err(err)
+}
+#[tauri::command]
+fn history(
+    node: State<'_, Node>,
+    conversation: String,
+    before: Option<i64>,
+    limit: usize,
+    query: String,
+) -> ApiResult<Vec<lanpeer_core::MessageView>> {
+    node.history(&conversation, before, limit, &query)
+        .map_err(err)
+}
+#[tauri::command]
+fn send_text(node: State<'_, Node>, conversation: String, text: String) -> ApiResult<String> {
+    node.send_text(&conversation, &text).map_err(err)
+}
+#[tauri::command]
+async fn send_file(
+    node: State<'_, Node>,
+    conversation: String,
+    path: String,
+    keep_copy: bool,
+) -> ApiResult<String> {
+    if path.starts_with("content://") {
+        return Err(
+            "当前版本尚不能读取 Android 文档提供器 URI；需要 Android 原生文档导入适配。".into(),
+        );
+    }
+    node.send_file(&conversation, PathBuf::from(path), keep_copy)
+        .await
+        .map_err(err)
+}
+#[tauri::command]
+async fn send_pasted(
+    node: State<'_, Node>,
+    conversation: String,
+    name: String,
+    bytes: Vec<u8>,
+) -> ApiResult<String> {
+    node.send_pasted(&conversation, name, bytes)
+        .await
+        .map_err(err)
+}
+#[tauri::command]
+fn transfer_control(
+    node: State<'_, Node>,
+    id: String,
+    peer: String,
+    action: String,
+) -> ApiResult<()> {
+    node.control_transfer(&id, &peer, &action).map_err(err)
+}
+#[tauri::command]
+fn decide_offer(node: State<'_, Node>, id: String, approve: bool) -> ApiResult<()> {
+    node.decide_offer(&id, approve).map_err(err)
+}
+#[tauri::command]
+fn open_attachment(
+    app: tauri::AppHandle,
+    node: State<'_, Node>,
+    id: String,
+    allow_risky: bool,
+) -> ApiResult<()> {
+    let path = node.local_file(&id).map_err(err)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if [
+        "exe", "msi", "bat", "cmd", "ps1", "vbs", "js", "jse", "wsf", "wsh", "lnk", "scr", "com",
+        "reg", "hta", "url", "apk", "sh", "desktop",
+    ]
+    .contains(&ext.as_str())
+        && !allow_risky
+    {
+        return Err("需要确认才能打开潜在可执行文件".into());
+    }
+    app.opener()
+        .open_path(path.to_str().ok_or("文件路径不是 UTF-8")?, None::<&str>)
+        .map_err(err)
+}
+#[tauri::command]
+async fn save_attachment(node: State<'_, Node>, id: String, path: String) -> ApiResult<()> {
+    if path.starts_with("content://") {
+        return Err("Android 文档保存适配尚未完成。".into());
+    }
+    node.save_as(&id, PathBuf::from(path)).await.map_err(err)
+}
+#[tauri::command]
+fn delete_message(node: State<'_, Node>, id: String, delete_owned_file: bool) -> ApiResult<()> {
+    node.delete_message(&id, delete_owned_file).map_err(err)
+}
+#[tauri::command]
+async fn export_backup(node: State<'_, Node>, path: String) -> ApiResult<()> {
+    if path.starts_with("content://") {
+        return Err("Android 文档保存适配尚未完成。".into());
+    }
+    node.export_backup(PathBuf::from(path)).await.map_err(err)
+}
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let root = app.path().app_data_dir()?.join("lanpeer");
+            let node = tauri::async_runtime::block_on(Node::start(root, Config::default()))?;
+            app.manage(node);
+            // No hidden daemon or startup registration. Explicit tray actions on desktop.
+            #[cfg(desktop)]
+            {
+                use tauri::{
+                    menu::{Menu, MenuItem},
+                    tray::TrayIconBuilder,
+                };
+                let show = MenuItem::with_id(app, "show", "显示 LanPeer", true, None::<&str>)?;
+                let hide = MenuItem::with_id(app, "hide", "隐藏到托盘", true, None::<&str>)?;
+                let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show, &hide, &quit])?;
+                let mut tray = TrayIconBuilder::new()
+                    .menu(&menu)
+                    .tooltip("LanPeer")
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                        "hide" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.hide();
+                            }
+                        }
+                        "quit" => {
+                            app.state::<Node>().stop();
+                            app.exit(0);
+                        }
+                        _ => {}
+                    });
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray = tray.icon(icon);
+                }
+                tray.build(app)?;
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            snapshot,
+            discoveries,
+            local_addresses,
+            revoke_peer,
+            pairing_code,
+            pairing_preview,
+            confirm_pair,
+            update_peer_ip,
+            save_settings,
+            create_group,
+            history,
+            send_text,
+            send_file,
+            send_pasted,
+            transfer_control,
+            decide_offer,
+            open_attachment,
+            save_attachment,
+            delete_message,
+            export_backup
+        ])
+        .run(tauri::generate_context!())
+        .expect("LanPeer startup failed; check port 45455 / local storage");
+}

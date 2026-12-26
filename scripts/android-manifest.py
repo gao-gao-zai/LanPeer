@@ -1,0 +1,14 @@
+"""Patch only the generated Android manifest after tauri android init."""
+from pathlib import Path
+import xml.etree.ElementTree as ET
+path = Path("app/src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+ns = "http://schemas.android.com/apk/res/android"
+ET.register_namespace("android", ns)
+tree = ET.parse(path)
+root = tree.getroot()
+known = {e.get(f"{{{ns}}}name") for e in root.findall("uses-permission")}
+for permission in ("INTERNET", "ACCESS_NETWORK_STATE", "ACCESS_WIFI_STATE", "CHANGE_WIFI_MULTICAST_STATE"):
+    name = f"android.permission.{permission}"
+    if name not in known:
+        root.insert(0, ET.Element("uses-permission", {f"{{{ns}}}name": name}))
+tree.write(path, encoding="utf-8", xml_declaration=True)
