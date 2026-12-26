@@ -144,6 +144,15 @@ def test_layout(page, width, height, mobile):
     page.get_by_role('button',name='我的手机',exact=False).first.click()
     page.wait_for_timeout(400)
     page.screenshot(path=str(OUT/f'{prefix}-dark.png'),animations='disabled')
+    if not mobile:
+        page.set_viewport_size({'width':380,'height':500})
+        page.wait_for_timeout(350)
+        assert page.get_by_role('button',name='关闭窗口').is_visible()
+        assert page.get_by_role('button',name='最小化').is_visible()
+        assert page.get_by_role('button',name='返回会话').is_visible()
+        assert page.get_by_role('button',name='发送消息').bounding_box()['y']<500
+        assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
+        page.screenshot(path=str(OUT/'desktop-narrow.png'),animations='disabled')
     assert not errors, errors
     print(prefix,'passed', len(page.evaluate('window.__qaCalls')), 'IPC fixture calls')
 try:

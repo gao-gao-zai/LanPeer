@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   core-and-ui:
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[android-ci]')
+    if: github.event_name != 'push' || (!contains(github.event.head_commit.message, '[android-ci]') && !contains(github.event.head_commit.message, '[windows-only]'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -47,6 +47,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   android-debug-apk:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[windows-only]')
     runs-on: ubuntu-latest
     timeout-minutes: 55
     steps:

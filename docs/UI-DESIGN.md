@@ -84,7 +84,7 @@ implemented with CSS and the project's existing open-source line icons.
 - Run `python scripts/ui-regression.py` with Python Playwright/Chromium. Test-only
   fixture injects Tauri API calls into the browser (never bundled into app).
   Screenshots of real production UI at desktop 1152x780 and mobile 390x844,
-  compact 360x640 reduced-motion preview, plus viewport shrink to emulate IME.
+  compact 360x640 reduced-motion preview, Windows 380x500 minimum with title bar retained, plus viewport shrink to emulate IME.
   Tests check search/filter, chat selection and back, draft retention, submit
   IPC, attachment tray, history search, pairing, device/transfer/settings
   navigation, dark theme, no overflows/errors, and rapid control transitions.

@@ -218,3 +218,11 @@ input[type=checkbox]{accent-color:var(--accent);cursor:pointer}.check-label{disp
 .device-info{text-align:left;border-radius:9px}.device-info:hover{color:var(--accent-text)}
 .identity-details{margin-top:9px;color:var(--muted);font-size:12px}.identity-details summary{cursor:pointer;color:var(--accent-text);font-weight:600;padding:6px 0}.identity-details code{display:block;font-size:12px;line-height:1.6;overflow-wrap:anywhere;user-select:text}
 @media(max-width:699px){.rail-button:hover{background:transparent}.attachment-inner{gap:11px}.attachment-inner>button{min-width:66px}.compose-keep{line-height:1.5}.bubble-footer .icon-button{min-width:42px}.identity-details summary{min-height:36px;display:flex;align-items:center}}
+
+/* A resized Windows window still needs draggable chrome and caption controls. */
+@media(max-width:699px){
+ .desktop-platform.app-shell{border:1px solid var(--line);border-radius:13px;padding-top:0}
+ .desktop-platform .titlebar{display:flex;flex:none}
+ .desktop-platform .title-private{display:none}
+ .desktop-platform .window-controls .icon-button{border-radius:0;width:40px;height:100%}
+}

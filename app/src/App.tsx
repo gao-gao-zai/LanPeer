@@ -46,7 +46,7 @@ export function App(){
   const chatList=allChats.filter(x=>(filter==='all'||(filter==='group')===x.group)&&(x.title.toLowerCase().includes(listSearch.toLowerCase())||x.last.toLowerCase().includes(listSearch.toLowerCase())));
   const pending=snapshot.offers.filter(o=>o.status==='pending').length+snapshot.outbox.filter(o=>['queued','sending','paused'].includes(o.status)).length;
   const discovered=(id:string)=>nearby.some(d=>d.id===id);
-  return <main className="app-shell">
+  return <main className={'app-shell '+(native&&!android?'desktop-platform':'')}>
     <TitleBar/>
     {!native&&<div className="preview-banner"><AlertCircle size={13}/>界面预览 · 本地通信未连接</div>}
     <div className={'main-grid '+(conversation&&page==='chats'?'chat-open':'')}>
