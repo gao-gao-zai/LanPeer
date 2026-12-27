@@ -12,6 +12,7 @@ use crate::{
         fingerprint, local_ip, parse_address, parse_pair_code, valid_name, verify_group, Identity,
     },
     protocol::{self as p, envelope::Payload, Ack, Delivery, FileChunk, GroupManifest, Message},
+    pairing::{self, PairSession, PairingBook},
     store::{self, MessageView, Peer, Queued, Settings, Snapshot, Store},
 };
 use std::{
@@ -82,6 +83,8 @@ struct Inner {
     receiving: Mutex<HashSet<String>>,
     stop: watch::Sender<bool>,
     discovery_error: Mutex<Option<String>>,
+    pairing: PairingBook,
+    runtime: tokio::runtime::Handle,
 }
 impl Node {
     pub async fn start(root: impl AsRef<Path>, config: Config) -> Result<Self> {
@@ -112,6 +115,8 @@ impl Node {
                 receiving: Mutex::new(HashSet::new()),
                 stop,
                 discovery_error: Mutex::new(None),
+                pairing: PairingBook::default(),
+                runtime: tokio::runtime::Handle::current(),
             }),
         };
         let server = node.clone();
@@ -204,8 +209,80 @@ impl Node {
         self.store()?.add_peer(&peer, &cert)?;
         Ok(peer)
     }
+    /// Begin a fresh, user-initiated pairing session. Discovery IDs are hints;
+    /// the exact certificate and TLS exporter are verified before SAS display.
+    /// An empty expected ID is allowed only for the advanced numeric-IP path.
+    pub fn start_pairing(&self, expected_id: &str, address: &str, port: u16) -> Result<PairSession> {
+        ensure!(expected_id.is_empty() || p::valid_id(expected_id), "设备 ID 无效");
+        ensure!(expected_id != self.id(), "不能连接到本机");
+        ensure!(!*self.inner.stop.borrow(), "本机服务已停止");
+        let source = parse_address(address, port).context("请输入有效的局域网地址和端口")?;
+        let (session, decisions) = self.inner.pairing.begin(expected_id.to_owned(), source, false)?;
+        let task_session = session.clone();
+        let node = self.clone();
+        self.inner.runtime.spawn(async move {
+            node.run_pairing(task_session, decisions, None, source).await;
+        });
+        Ok(session)
+    }
+    pub fn pairing_sessions(&self) -> Vec<PairSession> {
+        self.inner.pairing.sessions()
+    }
+    pub fn decide_pairing(&self, session_id: &str, accept: bool) -> Result<()> {
+        self.inner.pairing.decide(session_id, accept)
+    }
+    async fn accept_pairing(&self, stream: TcpStream, source: SocketAddr) -> Result<()> {
+        let (session, decisions) = self.inner.pairing.begin(String::new(), source, true)?;
+        self.run_pairing(session, decisions, Some(stream), source).await;
+        Ok(())
+    }
+    async fn run_pairing(&self, session: PairSession, decisions: watch::Receiver<Option<bool>>, inbound: Option<TcpStream>, source: SocketAddr) {
+        let id = session.id.clone();
+        let mut stop = self.inner.stop.subscribe();
+        let flow = async {
+            let mut early_decision = decisions.clone();
+            if *early_decision.borrow() == Some(false) { return Ok::<bool, anyhow::Error>(false); }
+            let card = self.pair_code()?;
+            let prepare = async {
+                if let Some(stream) = inbound {
+                    pairing::prepare_server(stream, &self.inner.identity, &card, source).await
+                } else {
+                    let stream = TcpStream::connect(source).await.context("无法连接对方，请确认对方 LanPeer 正在运行且处于同一局域网")?;
+                    pairing::prepare_client(stream, &self.inner.identity, &card, source, &session.peer_id).await
+                }
+            };
+            let (mut stream, remote, code) = tokio::select! {
+                result = timeout(pairing::HANDSHAKE_TTL, prepare) => result.context("配对握手超时，请确认对方在线且允许局域网访问")??,
+                _ = early_decision.changed() => return Ok(false),
+            };
+            self.inner.pairing.compare(&id, &remote.peer, code)?;
+            if !pairing::exchange_votes(&mut stream, decisions).await? { return Ok(false); }
+            // No durable trust before both explicit decisions on this TLS channel.
+            // A disconnect after mutual approval can prevent the other device from
+            // saving; the final saved acknowledgement distinguishes that outcome.
+            self.inner.pairing.persist_if_waiting(&id, || self.store()?.add_peer(&remote.peer, &remote.cert)).context("无法保存可信设备（请求可能已撤销）")?;
+            timeout(Duration::from_secs(5), pairing::exchange_saved(&mut stream)).await
+                .context("本机已保存，但未确认对方保存；请在两端检查设备列表")?
+                .context("本机已保存，但未确认对方保存；请在两端检查设备列表")?;
+            Ok(true)
+        };
+        if *stop.borrow() {
+            self.inner.pairing.finish(&id, "failed", Some("本机服务已停止".into()));
+            return;
+        }
+        let result = tokio::select! {
+            result = timeout(pairing::SESSION_TTL, flow) => match result {
+                Ok(Ok(true)) => ("paired", None),
+                Ok(Ok(false)) => ("rejected", Some("配对已取消或对方拒绝".into())),
+                Ok(Err(e)) => ("failed", Some(e.to_string())),
+                Err(_) => ("expired", Some("配对已超时，请重新发起；若已双方确认，请检查设备列表".into())),
+            },
+            _ = stop.changed() => ("failed", Some("本机服务已停止".into())),
+        };
+        self.inner.pairing.finish(&id, result.0, result.1);
+    }
     pub fn revoke_peer(&self, id: &str) -> Result<()> {
-        self.store()?.revoke_peer(id)
+        self.inner.pairing.revoke_with(id, || self.store()?.revoke_peer(id))
     }
     pub fn update_peer_ip(&self, id: &str, ip: &str, port: u16) -> Result<()> {
         let addr = parse_address(ip, port)?;
@@ -765,19 +842,33 @@ impl Node {
         Ok(config)
     }
     async fn serve(&self, listener: TcpListener) {
-        let sem = Arc::new(Semaphore::new(8));
+        // Pairing and trusted transport have separate budgets. The short peek
+        // is bounded and does not consume either protocol's first byte.
+        let preface_slots = Arc::new(Semaphore::new(16));
+        let trusted_slots = Arc::new(Semaphore::new(8));
+        let pairing_slots = Arc::new(Semaphore::new(1));
         let mut stop = self.inner.stop.subscribe();
         loop {
-            if *stop.borrow() {
-                return;
-            }
+            if *stop.borrow() { return; }
             tokio::select! {
                 _=stop.changed()=>{if *stop.borrow(){return}}
                 accept=listener.accept()=>{if let Ok((stream,source))=accept{
                     if !local_ip(source.ip()){continue}
-                    let Ok(permit)=sem.clone().try_acquire_owned() else {continue};
+                    let Ok(preface)=preface_slots.clone().try_acquire_owned() else {continue};
+                    let trusted=trusted_slots.clone();
+                    let pairing=pairing_slots.clone();
                     let node=self.clone();tokio::spawn(async move{
-                        let _permit=permit;let _=node.handle_connection(stream).await;
+                        let mut first=[0u8;1];
+                        let route = timeout(Duration::from_secs(2), stream.peek(&mut first)).await;
+                        drop(preface);
+                        if !matches!(route, Ok(Ok(1))) { return; }
+                        if first[0] == pairing::MAGIC[0] {
+                            let Ok(_permit)=pairing.try_acquire_owned() else {return};
+                            let _=node.accept_pairing(stream,source).await;
+                        } else if first[0] == 0x16 {
+                            let Ok(_permit)=trusted.try_acquire_owned() else {return};
+                            let _=node.handle_connection(stream).await;
+                        }
                     });
                 }}
             }

@@ -181,3 +181,17 @@ Desktop conversation outline and independent 66px navigation stroke follow a bou
 - Windows local file cards expose actual system CF_HDROP/OLE copy-only drag-out, copy file to clipboard and reveal in Explorer; commands resolve message IDs to existing local file paths. Missing local files cannot be exported. Native targets decide whether to accept the copy; the app never removes history/source files.
 - Windows title bar routes guarded left-button mouse gestures to native startDragging, excluding navigation/actions. Windows 11 DWM manages genuine top-level corners and native shadow; no competing CSS window border. Windows 10, maximized/snapped windows, VM/remote display may remain square. No custom accessibility-breaking clipping.
 - Real Explorer/other-app drop targets, actual WebView2 clipboard and DWM behavior require interactive Windows acceptance; CI exercises Rust-native primitives and core transfer while browser tests exercise renderer IPC, not a physical desktop.
+
+### 0.3.4 — simplified connection and coherent appearance
+- Nearby devices are the default entry point; full numeric IP and LP1 identity
+  cards stay in the Advanced section. Incoming requests are visible outside
+  Devices, without interrupting a message draft. Both screens compare the
+  same six-digit value and independently confirm; success follows the core
+  pairing result and trusted-device snapshot, not optimistic UI.
+- Approved A link mark is used for application/installer icons and brand.
+  Original vector is preserved, and Android adaptive foreground is scaled
+  to fit the launcher mask safe zone without modifying its line shapes.
+- Appearance separates theme, hand-drawn/rounded geometry, bounded ink
+  variation, motion and density. Persist preferences locally, preserve
+  user avatar colors and identity/data; resetting appearance is not data
+  deletion. Settings only expose implemented controls and accurate limits.

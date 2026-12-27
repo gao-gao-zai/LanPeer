@@ -7,10 +7,12 @@ import {useWindowChrome} from './WindowChrome';
 import {getCurrentWebview} from '@tauri-apps/api/webview';
 import {join} from '@tauri-apps/api/path';
 import {open,save} from '@tauri-apps/plugin-dialog';
-import {MessageCircle,MonitorSmartphone,ArrowLeftRight,Settings as Cog,Search,Plus,Users,ShieldCheck,Link2,WifiOff,Paperclip,Folder,Send,MoreHorizontal,Download,ExternalLink,Trash2,Check,CheckCheck,Clock,Pause,Play,X,Copy,FileText,ChevronDown,Minus,Square,ChevronLeft,Sun,Moon,AlertCircle,FolderDown,Image as ImageIcon,RefreshCw,ChevronRight,ArrowDown,LockKeyhole,MessageSquarePlus,UserRoundPlus,Monitor,Info,File,FolderOpen} from 'lucide-react';
+import {MessageCircle,MonitorSmartphone,ArrowLeftRight,Settings as Cog,Search,Plus,Users,ShieldCheck,Link2,WifiOff,Paperclip,Folder,Send,MoreHorizontal,Download,ExternalLink,Trash2,CheckCheck,Clock,Pause,Play,X,Copy,FileText,ChevronDown,Minus,Square,ChevronLeft,AlertCircle,FolderDown,Image as ImageIcon,RefreshCw,ChevronRight,ArrowDown,LockKeyhole,MessageSquarePlus,UserRoundPlus,Monitor,Info,File,FolderOpen} from 'lucide-react';
 import {Avatar,AvatarEditor} from './Avatar';
+import {AppearanceSettings,getAppearance,inkSeed,useAppearance} from './Appearance';
+import {usePairingController,NearbyPairing,PairSessionBody,PairNotice,pairActive,displayDeviceName} from './Pairing';
 import {useData,call,native,android,formatBytes,messageStatus,time} from './state';
-import type {Conversation,MessageView,PairPreview,Snapshot,Discovery,Settings} from './types';
+import type {Conversation,MessageView,PairPreview,PairSession,Snapshot,Discovery,Settings} from './types';
 
 const windowsDesktop=native&&!android&&/Windows/i.test(navigator.userAgent);
 type PendingAttachment={id:number;name:string;path?:string;bytes?:number[];preview?:string;size?:number};
@@ -51,15 +53,22 @@ function rememberHistory(conversation:string,rows:MessageView[]){historyCache.de
 function chatDate(t:number){if(!t)return '';const d=new Date(t),n=new Date();return d.toDateString()===n.toDateString()?time(t):new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric'}).format(d)}
 function dayLabel(t:number){const d=new Date(t);return d.toDateString()===new Date().toDateString()?'今天':new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'short'}).format(d)}
 // The line drawing is deliberately slight: no random geometry, layout shift, or per-frame path morph.
-function InkLine({draw=false,className=''}:{draw?:boolean;className?:string}){const reduced=useReducedMotion();return <svg className={'ink-line '+className} width="100%" height="12" viewBox="0 0 108 12" preserveAspectRatio="none" aria-hidden="true"><motion.path d="M2 8 Q21 1 38 5 T71 8 T106 5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" vectorEffect="non-scaling-stroke" initial={draw&&!reduced?{clipPath:'inset(0 100% 0 0)'}:false} animate={{clipPath:'inset(0 0% 0 0)'}} transition={{duration:reduced?0:.32,ease:'easeOut'}}/></svg>}
-function InkOutline({kind='bubble',draw=false,className=''}:{kind?:'bubble'|'out'|'selection'|'file'|'composer';draw?:boolean;className?:string}){const reduced=useReducedMotion();const d=kind==='selection'?'M3 19 Q4 4 18 4 C52 1 69 6 88 4 Q98 5 97 24 L98 77 Q97 97 86 97 C55 96 35 100 14 96 Q2 93 2 76 Z':kind==='out'?'M5 18 Q8 3 22 4 C50 0 75 4 88 5 Q98 5 97 20 L96 83 Q96 95 84 96 C69 98 35 94 17 97 Q3 95 2 80 Z':kind==='composer'?'M4 50 Q4 5 18 5 C45 2 62 5 85 4 Q98 4 98 50 Q98 96 83 96 C57 96 41 93 19 96 Q3 96 4 50 Z':kind==='file'?'M3 19 Q3 4 14 4 C33 2 52 4 88 3 Q97 4 97 20 L98 79 Q97 97 84 97 C50 93 40 98 12 96 Q3 94 2 81 Z':'M5 18 Q8 3 23 4 C48 5 70 1 89 5 Q98 6 97 22 L97 79 Q97 94 85 96 C66 95 34 99 17 96 Q3 97 3 80 Z';
+function InkLine({draw=false,className=''}:{draw?:boolean;className?:string}){const reduced=useReducedMotion(),rounded=useAppearance().style==='rounded';return <svg className={'ink-line '+className} width="100%" height="12" viewBox="0 0 108 12" preserveAspectRatio="none" aria-hidden="true"><motion.path d={rounded?"M2 6 H106":"M2 8 Q21 1 38 5 T71 8 T106 5"} fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" vectorEffect="non-scaling-stroke" initial={draw&&!reduced?{clipPath:'inset(0 100% 0 0)'}:false} animate={{clipPath:'inset(0 0% 0 0)'}} transition={{duration:reduced?0:.32,ease:'easeOut'}}/></svg>}
+function InkOutline({kind='bubble',draw=false,className='',seedKey}:{kind?:'bubble'|'out'|'selection'|'file'|'composer';draw?:boolean;className?:string;seedKey?:string}){const reduced=useReducedMotion(),appearance=useAppearance();let d=kind==='selection'?'M3 19 Q4 4 18 4 C52 1 69 6 88 4 Q98 5 97 24 L98 77 Q97 97 86 97 C55 96 35 100 14 96 Q2 93 2 76 Z':kind==='out'?'M5 18 Q8 3 22 4 C50 0 75 4 88 5 Q98 5 97 20 L96 83 Q96 95 84 96 C69 98 35 94 17 97 Q3 95 2 80 Z':kind==='composer'?'M4 50 Q4 5 18 5 C45 2 62 5 85 4 Q98 4 98 50 Q98 96 83 96 C57 96 41 93 19 96 Q3 96 4 50 Z':kind==='file'?'M3 19 Q3 4 14 4 C33 2 52 4 88 3 Q97 4 97 20 L98 79 Q97 97 84 97 C50 93 40 98 12 96 Q3 94 2 81 Z':'M5 18 Q8 3 23 4 C48 5 70 1 89 5 Q98 6 97 22 L97 79 Q97 94 85 96 C66 95 34 99 17 96 Q3 97 3 80 Z';
+// Semantic message ID selects a slight contour family; no changing geometry on polls.
+if(appearance.style==='rounded')return null;
+if(appearance.variation&&seedKey){
+ const family=Math.floor(inkSeed(seedKey)*3);
+ if(family===1)d=kind==='file'?'M3 21 Q2 5 15 4 C45 6 64 1 88 4 Q97 6 97 20 L97 78 Q97 95 84 96 C55 97 35 94 12 97 Q3 95 3 81 Z':kind==='out'?'M4 18 Q7 5 22 5 C50 2 77 7 88 4 Q98 5 98 22 L97 81 Q96 96 85 96 C65 94 33 99 17 96 Q3 95 3 79 Z':'M5 19 Q7 4 23 5 C49 7 69 2 89 4 Q97 5 97 22 L97 80 Q96 96 85 97 C65 93 35 98 17 95 Q3 96 3 80 Z';
+ if(family===2)d=kind==='file'?'M3 20 Q4 5 15 4 C45 1 69 6 89 3 Q97 4 97 21 L98 79 Q97 96 85 97 C54 95 34 99 13 95 Q3 94 2 80 Z':kind==='out'?'M5 20 Q7 4 21 4 C50 6 71 1 88 5 Q98 6 97 20 L97 81 Q95 95 84 96 C63 99 37 94 17 96 Q3 95 2 79 Z':'M5 18 Q8 4 23 5 C48 2 70 6 89 4 Q98 5 97 23 L96 79 Q97 95 84 96 C65 97 36 94 17 97 Q3 95 3 80 Z';
+}
 return <svg className={'ink-outline ink-'+kind+' '+className} viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path className="ink-fill" d={d}/><motion.path className="ink-stroke" d={d} fill="none" vectorEffect="non-scaling-stroke" initial={draw&&!reduced?{clipPath:'inset(0 100% 0 0)'}:false} animate={{clipPath:'inset(0 0% 0 0)'}} transition={{duration:reduced?0:.36,ease:'easeOut'}}/></svg>}
-function BrandMark(){return <svg className="link-mark" width="48" height="28" viewBox="0 0 48 28" fill="none" aria-hidden="true"><path d="M27 4 C13 -1 3 11 4 19 C6 28 27 19 32 11" stroke="var(--accent)" strokeWidth="2.1" strokeLinecap="round"/><path d="M18 22 C33 28 45 13 43 7 C40 -1 21 4 17 15" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round"/></svg>}
-function SketchIcon({name,size=24}:{name:Page;size?:number}){return <svg width={size} height={size} viewBox="0 0 28 28" fill="none" aria-hidden="true" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" strokeLinecap="round">{name==='chats'?<path d="M5 21L3 25l7-3c7 2 15-3 15-10C25 4 17 2 11 4 3 6 2 15 5 21z"/>:name==='devices'?<><path d="M5 5l17-.2.3 14L5 19z"/><path d="M5 19L2 23l23-.2-3-4M8 23h13"/></>:name==='transfers'?<><path d="M4 9l19-.2-5-5m5 5-5 5M24 19L5 19l5 5m-5-5 5-5"/></>:<><path d="M11 4l1-2 4 .1 1 3 3 1 3-1 2 4-2 2 .1 4 2 2-2 4-3-1-3 2-1 3-4-.2-1-3-3-1-3 1-2-4 2-2-.1-4-2-2 2-4 3 1z"/><circle cx="14" cy="14" r="4.2"/></>}</svg>}
+function BrandMark(){return <svg className="link-mark" width="28" height="28" viewBox="0 0 512 512" fill="none" aria-hidden="true"><rect x="8" y="8" width="496" height="496" rx="108" fill="#fdfdfc"/><g strokeLinejoin="round" strokeLinecap="round" strokeWidth="40"><path d="M 287,153 C 243,135 186,159 143,205 C 98,253 95,304 127,328 C 161,354 215,330 262,285 C 276,272 289,257 296,243" stroke="#f25e32"/><path d="M 219,361 C 267,380 326,355 371,308 C 415,260 419,212 388,187 C 357,161 301,183 254,228 C 241,241 228,257 221,273" stroke="#212838"/></g></svg>}
+function SketchIcon({name,size=24}:{name:Page;size?:number}){const rounded=useAppearance().style==='rounded';if(rounded){const Icon=pages.find(p=>p.id===name)!.icon;return <Icon size={size} strokeWidth={1.8} aria-hidden="true"/>}return <svg width={size} height={size} viewBox="0 0 28 28" fill="none" aria-hidden="true" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" strokeLinecap="round">{name==='chats'?<path d="M5 21L3 25l7-3c7 2 15-3 15-10C25 4 17 2 11 4 3 6 2 15 5 21z"/>:name==='devices'?<><path d="M5 5l17-.2.3 14L5 19z"/><path d="M5 19L2 23l23-.2-3-4M8 23h13"/></>:name==='transfers'?<><path d="M4 9l19-.2-5-5m5 5-5 5M24 19L5 19l5 5m-5-5 5-5"/></>:<><path d="M11 4l1-2 4 .1 1 3 3 1 3-1 2 4-2 2 .1 4 2 2-2 4-3-1-3 2-1 3-4-.2-1-3-3-1-3 1-2-4 2-2-.1-4-2-2 2-4 3 1z"/><circle cx="14" cy="14" r="4.2"/></>}</svg>}
 function Nav({page,pending,navigate,compact=false,inactive=false}:{page:Page;pending:number;navigate:(p:Page)=>void;compact?:boolean;inactive?:boolean}){
- const reduced=useReducedMotion();const nav=useRef<HTMLElement>(null);const [ink,setInk]=useState<{x:number;scale:number}|null>(null);
- useLayoutEffect(()=>{const el=nav.current;if(!el)return;const update=()=>{const button=el.querySelector<HTMLElement>('[aria-current="page"]');if(!button||!el.clientWidth)return;const a=el.getBoundingClientRect(),b=button.getBoundingClientRect();const x=b.left-a.left+b.width/2-32;const scale=Math.min(1.15,Math.max(.72,(b.width-12)/64));setInk(prev=>prev&&Math.abs(prev.x-x)<.1&&Math.abs(prev.scale-scale)<.01?prev:{x,scale})};update();const ro=new ResizeObserver(update);ro.observe(el);return()=>ro.disconnect()},[page]);
- return <nav ref={nav} inert={inactive} className={'ink-nav '+(compact?'compact-nav':'desktop-nav')} aria-label="主导航">{pages.map(({id,name})=><button key={id} type="button" aria-label={name} title={name} onClick={()=>navigate(id)} className={'rail-button '+(page===id?'active':'')} aria-current={page===id?'page':undefined}><SketchIcon name={id}/><span>{id==='chats'?'消息':name}</span>{id==='transfers'&&pending>0&&<i>{pending>9?'9+':pending}</i>}</button>)}{ink&&<NavInk pos={ink.x+32} reduced={reduced}/>}</nav>
+ const reduced=useReducedMotion(),appearance=useAppearance();const nav=useRef<HTMLElement>(null);const [ink,setInk]=useState<{x:number;scale:number;target:Page}|null>(null);
+ useLayoutEffect(()=>{const el=nav.current;if(!el)return;const update=()=>{const button=el.querySelector<HTMLElement>('[aria-current="page"]');if(!button||!el.clientWidth)return;const a=el.getBoundingClientRect(),b=button.getBoundingClientRect();const x=b.left-a.left+b.width/2-32;const scale=Math.min(1.15,Math.max(.72,(b.width-12)/64));setInk(prev=>prev&&prev.target===page&&Math.abs(prev.x-x)<.1&&Math.abs(prev.scale-scale)<.01?prev:{x,scale,target:page})};update();const ro=new ResizeObserver(update);ro.observe(el);return()=>ro.disconnect()},[page]);
+ return <nav ref={nav} inert={inactive} className={'ink-nav '+(compact?'compact-nav':'desktop-nav')} aria-label="主导航">{pages.map(({id,name})=><button key={id} type="button" aria-label={name} title={name} onClick={()=>navigate(id)} className={'rail-button '+(page===id?'active':'')} aria-current={page===id?'page':undefined}><SketchIcon name={id}/><span>{id==='chats'?'消息':name}</span>{id==='transfers'&&pending>0&&<i>{pending>9?'9+':pending}</i>}</button>)}{ink&&(appearance.style==='rounded'?<motion.span className="standard-nav-track" aria-hidden="true" initial={false} animate={{x:ink.x,scaleX:ink.scale}} transition={reduced?{duration:0}:flow}/>:<NavInk key={appearance.variation?"varied":"fixed"} pos={ink.x+32} targetKey={ink.target} variation={appearance.variation} reduced={reduced}/>)}</nav>
 }
 function navTravelProgress(x:number){
  const f=clamp01(x),ramp=.18,v=1/(1-ramp);
@@ -141,24 +150,42 @@ class NavFollowController{
    const next=this.run as NavRun|null;return next?next.route.frame(0):this.stable.shape;
  }
 }
-function NavInk({pos,reduced}:{pos:number;reduced:boolean}){
- const path=useRef<SVGPathElement>(null),controller=useRef<NavFollowController|null>(null),seed=useRef(Math.random()),lastPos=useRef(pos),raf=useRef(0),generation=useRef(0);
+function NavInk({pos,targetKey,variation,reduced}:{pos:number;targetKey:Page;variation:boolean;reduced:boolean}){
+ const path=useRef<SVGPathElement>(null),controller=useRef<NavFollowController|null>(null);
+ const [initialSeed]=useState(()=>variation?inkSeed('nav:'+targetKey):.10);
+ const seed=useRef(initialSeed),previousKey=useRef(targetKey),sequence=useRef(0),lastPos=useRef(pos),raf=useRef(0),generation=useRef(0);
  useLayoutEffect(()=>{
    const el=path.current;if(!el)return;if(raf.current)cancelAnimationFrame(raf.current);const token=++generation.current;
-   if(Math.abs(pos-lastPos.current)>.35){seed.current=newInkSeed(seed.current);lastPos.current=pos}
+   const changed=targetKey!==previousKey.current,resized=Math.abs(pos-lastPos.current)>.35&&!changed;
+   if(changed){previousKey.current=targetKey;if(variation)seed.current=newInkSeed(seed.current,'nav:'+targetKey,++sequence.current)}
+   lastPos.current=pos;
+   if(resized)controller.current=new NavFollowController(pos,seed.current);
    const c=controller.current??(controller.current=new NavFollowController(pos,seed.current));
    const paint=(pts:Point[])=>el.setAttribute('d',strokeD(pts));
    paint(c.select(pos,seed.current,performance.now(),reduced));
    const tick=(ts:number)=>{if(token!==generation.current)return;paint(c.step(ts));if(c.run&&!reduced)raf.current=requestAnimationFrame(tick);else raf.current=0};
    if(c.run&&!reduced)raf.current=requestAnimationFrame(tick);
    return()=>{generation.current++;if(raf.current)cancelAnimationFrame(raf.current);raf.current=0};
- },[pos,reduced]);
+ },[pos,targetKey,variation,reduced]);
  return <svg className="material-nav-line" aria-hidden="true"><path ref={path} stroke="var(--accent)" className="material-nav-stroke" fill="none" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round"/></svg>
 }
 function ConversationOutline({activeId,listRef,revision}:{activeId:string|null;listRef:React.RefObject<HTMLDivElement|null>;revision:string}){
- const reduced=useReducedMotion();const [pos,setPos]=useState<{x:number;y:number;width:number;height:number}|null>(null);
- useLayoutEffect(()=>{let raf=0;let observer:ResizeObserver|null=null;const mount=()=>{const list=listRef.current;if(!list){raf=requestAnimationFrame(mount);return}const update=()=>{const row=activeId?Array.from(list.querySelectorAll<HTMLElement>('[data-chat-id]')).find(x=>x.dataset.chatId===activeId):undefined;if(!row||!list.clientWidth){setPos(null);return}const rect=row.getBoundingClientRect(),parent=list.getBoundingClientRect();const next={x:rect.left-parent.left+list.scrollLeft-1,y:rect.top-parent.top+list.scrollTop+2,width:rect.width+2,height:rect.height-4};setPos(prev=>prev&&Object.keys(next).every(k=>Math.abs(prev[k as keyof typeof prev]-next[k as keyof typeof prev])<.5)?prev:next)};update();const ro=new ResizeObserver(update);observer=ro;ro.observe(list);const target=activeId?Array.from(list.querySelectorAll<HTMLElement>('[data-chat-id]')).find(x=>x.dataset.chatId===activeId):undefined;if(target)ro.observe(target)};mount();return()=>{cancelAnimationFrame(raf);observer?.disconnect()}},[activeId,revision,listRef]);
- return pos&&pos.width>4&&pos.height>4?<TravelInk pos={pos} reduced={reduced}/>:null
+ const reduced=useReducedMotion(),appearance=useAppearance();const [pos,setPos]=useState<(InkRect&{id:string})|null>(null);
+ useLayoutEffect(()=>{
+   let raf=0;let observer:ResizeObserver|null=null;
+   const mount=()=>{
+     const list=listRef.current;if(!list){raf=requestAnimationFrame(mount);return}
+     const find=()=>activeId?Array.from(list.querySelectorAll<HTMLElement>('[data-chat-id]')).find(x=>x.dataset.chatId===activeId):undefined;
+     const update=()=>{const row=find();if(!row||!list.clientWidth){setPos(null);return}
+       const rect=row.getBoundingClientRect(),parent=list.getBoundingClientRect();
+       const next={id:activeId!,x:rect.left-parent.left+list.scrollLeft-1,y:rect.top-parent.top+list.scrollTop+2,width:rect.width+2,height:rect.height-4};
+       setPos(prev=>prev&&prev.id===next.id&&sameRect(prev,next)?prev:next);
+     };
+     update();const ro=new ResizeObserver(update);observer=ro;ro.observe(list);const target=find();if(target)ro.observe(target);
+   };mount();return()=>{cancelAnimationFrame(raf);observer?.disconnect()}
+ },[activeId,revision,listRef,appearance.density]);
+ if(!pos||pos.width<=4||pos.height<=4)return null;
+ return appearance.style==='rounded'?<motion.div className="regular-selection-frame" aria-hidden="true" initial={false} animate={{x:pos.x,y:pos.y,width:pos.width,height:pos.height}} transition={reduced?{duration:0}:flow}/>:<TravelInk key={appearance.variation?'varied':'fixed'} pos={pos} targetKey={pos.id} variation={appearance.variation} reduced={reduced}/>
 }
 type InkRect={x:number;y:number;width:number;height:number};
 type Point={x:number;y:number};
@@ -190,10 +217,10 @@ function outline(r:InkRect){
  for(const [b,c,d] of segments){for(let j=1;j<=15;j++)points.push(cubic(prev,b,c,d,j/15));prev=d}
  return points;
 }
-function newInkSeed(previous:number,oldForRow?:number){
+function newInkSeed(previous:number,key:string,sequence:number,oldForRow?:number){
  const prior=Math.floor(previous*4),row=oldForRow===undefined?-1:Math.floor(oldForRow*4);
  const choices=[0,1,2,3].filter(n=>n!==prior&&n!==row);
- return (choices[Math.floor(Math.random()*choices.length)]+Math.random())/4;
+ return (choices[Math.floor(inkSeed(key+':'+sequence+':family')*choices.length)]+inkSeed(key+':'+sequence+':detail'))/4;
 }
 function variedOutline(rect:InkRect,seed:number){
  const base=outline(rect),res=arc(base),n=base.length-1;
@@ -250,9 +277,10 @@ function navStrand(x:number,y:number,bend:number,direction:number,seed=0){
 type InkTarget={rect:InkRect;shape:Point[];seed:number};
 type InkRun={start:InkTarget;end:InkTarget;origin:Point[];destination:Point[];route:Arc;oldLength:number;bridgeLength:number;newLength:number;normalMs:number;progress:number;from:number;to:number;started:number;ms:number;settling:boolean};
 const sameRect=(a:InkRect,b:InkRect)=>Math.abs(a.x-b.x)<.5&&Math.abs(a.y-b.y)<.5&&Math.abs(a.width-b.width)<.5&&Math.abs(a.height-b.height)<.5;
-function TravelInk({pos,reduced}:{pos:InkRect;reduced:boolean}){
+function TravelInk({pos,targetKey,variation,reduced}:{pos:InkRect;targetKey:string;variation:boolean;reduced:boolean}){
  const svg=useRef<SVGSVGElement>(null),trace=useRef<SVGPathElement>(null),priorFill=useRef<SVGPathElement>(null),nextFill=useRef<SVGPathElement>(null),nib=useRef<SVGCircleElement>(null);
- const seed=useRef(Math.random()),rowSeeds=useRef(new Map<number,number>());const [initialTarget]=useState<InkTarget>(()=>({rect:pos,shape:variedOutline(pos,seed.current),seed:seed.current}));const initial=useRef(initialTarget);
+ const [initialSeed]=useState(()=>variation?inkSeed('selection:'+targetKey):.10);
+ const seed=useRef(initialSeed),previousKey=useRef(targetKey),sequence=useRef(0),rowSeeds=useRef(new Map<string,number>());const [initialTarget]=useState<InkTarget>(()=>({rect:pos,shape:variation?variedOutline(pos,seed.current):outline(pos),seed:seed.current}));const initial=useRef(initialTarget);
  const stable=useRef(initial.current),latest=useRef(initial.current),run=useRef<InkRun|null>(null),raf=useRef(0),mounted=useRef(false),reduceNow=useRef(reduced);reduceNow.current=reduced;
  const paint=(pts:Point[],oldOpacity:number,newOpacity:number,travel:boolean,tip:boolean)=>{
    trace.current?.setAttribute('d',strokeD(pts)+(travel?'':' Z'));
@@ -301,12 +329,12 @@ function TravelInk({pos,reduced}:{pos:InkRect;reduced:boolean}){
  useLayoutEffect(()=>{
     let T:InkTarget;const prev=latest.current;
     if(!mounted.current){mounted.current=true;T=initial.current;commit(T);return}
-    if(sameRect(prev.rect,pos)){T=prev}
-    else{
-      const key=Math.round(pos.y+pos.height/2);seed.current=newInkSeed(seed.current,rowSeeds.current.get(key));rowSeeds.current.set(key,seed.current);if(rowSeeds.current.size>48)rowSeeds.current.delete(rowSeeds.current.keys().next().value!);
-      T={rect:pos,shape:variedOutline(pos,seed.current),seed:seed.current};
-    }
+    const changed=targetKey!==previousKey.current;
+    if(changed){previousKey.current=targetKey;if(variation){seed.current=newInkSeed(seed.current,'selection:'+targetKey,++sequence.current,rowSeeds.current.get(targetKey));rowSeeds.current.set(targetKey,seed.current);if(rowSeeds.current.size>48)rowSeeds.current.delete(rowSeeds.current.keys().next().value!)}}
+    if(!changed&&sameRect(prev.rect,pos)){T=prev}
+    else{T={rect:pos,shape:variation?variedOutline(pos,seed.current):outline(pos),seed:seed.current}}
     latest.current=T;
+    if(!changed&&!sameRect(prev.rect,pos)){cancel();commit(T);return}
     if(reduced){cancel();commit(T);return}
     const r=run.current;
     if(!r){if(!sameRect(stable.current.rect,T.rect))begin(T);else if(stable.current!==T)commit(T);return}
@@ -315,7 +343,7 @@ function TravelInk({pos,reduced}:{pos:InkRect;reduced:boolean}){
     if(!r.settling)retween(r,r.progress<.5?0:1,true);
     // Existing route is immutable until its endpoint. Unrelated clicks
     // only replace latest.current, never append, restart or enqueue.
- },[pos,reduced]);
+ },[pos,targetKey,variation,reduced]);
  useLayoutEffect(()=>()=>{cancel();mounted.current=false},[]);
  return <svg className="unwind-ink material-rope" ref={svg} aria-hidden="true"><path ref={priorFill} fill="var(--selected-paper)" opacity="0"/><path ref={nextFill} fill="var(--selected-paper)" opacity="0"/><path ref={trace} className="unwind-stroke" fill="none" stroke="var(--ink)" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round"/><circle ref={nib} r="2.4" fill="var(--accent)" opacity="0"/></svg>
 }
@@ -378,8 +406,16 @@ function TitleBar({page,navigate,pending,report}:{page:Page;navigate:(p:Page)=>v
 export function App(){
   const snapshot=useData(s=>s.snapshot);const nearby=useData(s=>s.nearby);const error=useData(s=>s.error);const refresh=useData(s=>s.refresh);const refreshDevices=useData(s=>s.refreshDevices);
   const [page,setPage]=useState<Page>('chats');const [selected,setSelected]=useState<string|null>(null);const [recentSelection,setRecentSelection]=useState<string|null>(null);const [listSearch,setListSearch]=useState('');const [filter,setFilter]=useState<'all'|'device'|'group'>('all');
-  const [dialog,setDialog]=useState<'pair'|'group'|'multi'|'new'|null>(null);const [pairIp,setPairIp]=useState('');
-  const [theme,setTheme]=useState<'light'|'dark'>(()=>(localStorage.getItem('lanpeer-theme')|| (matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'))==='dark'?'dark':'light');
+  const [dialog,setDialog]=useState<'pair'|'legacy-pair'|'group'|'multi'|'new'|null>(null);
+  const pairing=usePairingController();
+  const pairDialogOpen=dialog==='pair'||dialog==='legacy-pair';
+  const pairDialogRef=useRef(pairDialogOpen);pairDialogRef.current=pairDialogOpen;
+  const pairAfterPop=useRef<(()=>void)|null>(null);const pairBack=useRef<()=>void>(()=>{});
+  const surfacedRequests=useRef(new Set<string>());
+  const endPair=(after?:()=>void)=>{setDialog(null);if(window.history.state?.lanpeerPair){pairAfterPop.current=after||(()=>{});window.history.back()}else after?.()};
+  const dismissPair=async()=>{if(dialog==='legacy-pair'){endPair();return}if(await pairing.dismiss())endPair();else if(!window.history.state?.lanpeerPair)window.history.pushState({...window.history.state,lanpeerPair:true},'')};
+  pairBack.current=()=>void dismissPair();
+  useEffect(()=>{if(pairDialogOpen&&!window.history.state?.lanpeerPair&&!pairAfterPop.current)window.history.pushState({...window.history.state,lanpeerPair:true},'')},[pairDialogOpen]);
   const action=useAction();const reduced=useReducedMotion();const listInput=useRef<HTMLInputElement>(null);const listRef=useRef<HTMLDivElement>(null);
   const [compactLayout,setCompactLayout]=useState(()=>matchMedia('(max-width:699px)').matches);const [compactOpen,setCompactOpen]=useState(false);const compactOpenRef=useRef(false);
   const selectedRef=useRef(selected);selectedRef.current=selected;const closeTimer=useRef<ReturnType<typeof setTimeout>|null>(null);const expectedPop=useRef(false);
@@ -387,7 +423,6 @@ export function App(){
   const cancelClose=()=>{if(closeTimer.current){clearTimeout(closeTimer.current);closeTimer.current=null}};
   const ensureHistoryEntry=()=>{if(!window.history.state?.lanpeerChat)window.history.pushState({lanpeerChat:true},'')};
   useEffect(()=>{const media=matchMedia('(max-width:699px)');const update=()=>{setCompactLayout(media.matches);if(media.matches&&selectedRef.current){cancelClose();ensureHistoryEntry();setChatOpen(true)}else if(!media.matches){cancelClose();setChatOpen(false)}};media.addEventListener('change',update);return()=>{media.removeEventListener('change',update);cancelClose()}},[]);
-  useEffect(()=>{document.documentElement.dataset.theme=theme;localStorage.setItem('lanpeer-theme',theme)},[theme]);
   useEffect(()=>{document.documentElement.dataset.motion=reduced?'limited':'full'},[reduced]);
   useEffect(()=>{void refresh();void refreshDevices();const a=setInterval(()=>void refresh(),1000);const b=setInterval(()=>void refreshDevices(),4000);return()=>{clearInterval(a);clearInterval(b)}},[refresh,refreshDevices]);
   // A newly paired peer is reachable from Devices even before its first message exists.
@@ -398,15 +433,31 @@ export function App(){
   const choose=(id:string)=>{watchMotionBudget();cancelClose();setSelected(id);setRecentSelection(id);setPage('chats');setDialog(null);if(narrow()){ensureHistoryEntry();setChatOpen(true)}};
   const back=()=>{watchMotionBudget();if(narrow())closeChat();else setSelected(null)};
   const navigate=(id:Page)=>{if(id!==page){watchMotionBudget();if(narrow()&&compactOpenRef.current)closeChat();setPage(id)}};
-  useEffect(()=>{const onPop=()=>{if(expectedPop.current){expectedPop.current=false;if(compactOpenRef.current)ensureHistoryEntry();return}if(compactOpenRef.current)closeChat(true)};window.addEventListener('popstate',onPop);return()=>window.removeEventListener('popstate',onPop)},[closeChat]);
-  const showPair=(ip='')=>{setPairIp(ip);setDialog('pair')};
-  useEffect(()=>{const handler=(e:globalThis.KeyboardEvent)=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();setPage('chats');if(narrow()&&compactOpenRef.current)closeChat();requestAnimationFrame(()=>listInput.current?.focus())}else if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='n'){e.preventDefault();setDialog('new')} };window.addEventListener('keydown',handler);return()=>window.removeEventListener('keydown',handler)},[closeChat]);
+  useEffect(()=>{const onPop=()=>{if(pairAfterPop.current){const after=pairAfterPop.current;pairAfterPop.current=null;after();return}if(pairDialogRef.current&&!window.history.state?.lanpeerPair){pairBack.current();return}if(expectedPop.current){expectedPop.current=false;if(compactOpenRef.current)ensureHistoryEntry();return}if(compactOpenRef.current)closeChat(true)};window.addEventListener('popstate',onPop);return()=>window.removeEventListener('popstate',onPop)},[closeChat]);
+  const showPair=(device?:Discovery)=>{pairing.reset();setDialog('pair');if(device)void pairing.start({expectedId:device.id,address:device.address,port:device.port,name:device.name})};
+  const openRequest=(session:PairSession)=>{surfacedRequests.current.add(session.id);pairing.open(session);setDialog('pair')};
+  const notices=pairing.sessions.filter(s=>pairActive(s)&&s.id!==pairing.selectedId);
+  const notice=notices.find(s=>s.incoming&&s.status==='compare')??notices[0];
+  // Surface incoming requests on any page without interrupting typing or another dialog.
+  useEffect(()=>{
+    if(dialog||pairAfterPop.current||document.querySelector('[role="dialog"]')||document.activeElement?.matches('input,textarea,[contenteditable="true"]'))return;
+    const request=pairing.sessions.find(s=>s.incoming&&s.status==='compare'&&!surfacedRequests.current.has(s.id));
+    if(request){openRequest(request)}
+    if(surfacedRequests.current.size>64){surfacedRequests.current=new Set(pairing.sessions.map(s=>s.id))}
+  },[pairing.sessions,dialog]);
+  const pairedSession=pairing.session;
+  useEffect(()=>{
+    if(dialog!=='pair'||pairedSession?.status!=='paired'||!snapshot.peers.some(p=>p.id===pairedSession.peerId&&p.trusted)||pairAfterPop.current)return;
+    const id=pairedSession.peerId;pairing.reset();endPair(()=>choose(id));
+  },[dialog,pairedSession,snapshot.peers]);
+  useEffect(()=>{const handler=(e:globalThis.KeyboardEvent)=>{if(pairDialogRef.current)return;if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();setPage('chats');if(narrow()&&compactOpenRef.current)closeChat();requestAnimationFrame(()=>listInput.current?.focus())}else if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='n'){e.preventDefault();setDialog('new')} };window.addEventListener('keydown',handler);return()=>window.removeEventListener('keydown',handler)},[closeChat]);
   const chatList=allChats.filter(x=>(filter==='all'||(filter==='group')===x.group)&&(x.title.toLowerCase().includes(listSearch.toLowerCase())||x.last.toLowerCase().includes(listSearch.toLowerCase())));
   const pending=snapshot.offers.filter(o=>o.status==='pending').length+snapshot.outbox.filter(o=>['queued','sending','paused'].includes(o.status)).length;
   const discovered=(id:string)=>nearby.some(d=>d.id===id);
   return <main className={'app-shell '+(native&&!android?'desktop-platform':'')}>
     <TitleBar page={page} navigate={navigate} pending={pending} report={action.setToast}/>
     {!native&&<div className="preview-banner"><AlertCircle size={13}/>界面预览 · 本地通信未连接</div>}
+    {notice&&!pairDialogOpen&&<PairNotice session={notice} count={notices.length} onOpen={()=>openRequest(notice)}/>}
     <div className={'main-grid '+(compactOpen&&conversation&&page==='chats'?'chat-open':'')}>
       <Nav page={page} navigate={navigate} pending={pending} compact inactive={compactLayout&&compactOpen&&page==='chats'}/>
       {page==='chats' ? <>
@@ -425,15 +476,18 @@ export function App(){
           {conversation?<div key={conversation.id} className="chat-stage"><Chat active={!compactLayout||compactOpen} conversation={conversation} snapshot={snapshot} onBack={back} onMulti={()=>setDialog('multi')} report={action.setToast}/></div>:<div className="welcome" key="welcome"><div className="welcome-illustration"><span className="welcome-node left"><Monitor size={33} strokeWidth={1.5}/></span><span className="welcome-link"><span/><LockKeyhole size={17}/><span/></span><span className="welcome-node right"><MonitorSmartphone size={34} strokeWidth={1.5}/></span></div><h1>{allChats.length?'选择一个会话':'和身边的设备聊起来'}</h1><p>{allChats.length?'从左侧选择设备或群聊，继续你的对话。':'不用账号，也不需要服务器。连接可信设备后，即可直接聊天和共享文件。'}</p><button className="primary" onClick={()=>allChats.length?setDialog('new'):showPair()}><Plus size={18}/>{allChats.length?'新建聊天':'连接设备'}</button><span className="welcome-security"><ShieldCheck size={16}/> 私密通信 · 不经云端</span></div>}
         </section>
       </>:<section className="content full-page"><div key={page} className="page-container">
-        {page==='devices'&&<Devices snapshot={snapshot} onPair={showPair} onChat={choose} report={action.setToast}/>}
+        {page==='devices'&&<Devices snapshot={snapshot} onPair={showPair} onChat={choose} onSettings={()=>navigate('settings')} report={action.setToast}/>}
         {page==='transfers'&&<Transfers snapshot={snapshot} report={action.setToast}/>}
-        {page==='settings'&&<SettingsPage snapshot={snapshot} report={action.setToast} theme={theme} setTheme={setTheme}/>}
+        {page==='settings'&&<SettingsPage snapshot={snapshot} report={action.setToast}/>}
       </div></section>}
     </div>
     {error&&<div className="runtime-error"><AlertCircle size={15}/>本地服务连接失败：{error}</div>}
     <AnimatePresence>{action.toast&&<motion.div role="alert" className="toast" initial={{opacity:0,y:12}} animate={{opacity:1,y:0}} exit={{opacity:0}} transition={reduced?{duration:0}:flow}><Info size={18}/>{action.toast}<IconButton title="关闭提示" onClick={()=>action.setToast('')}><X size={16}/></IconButton></motion.div>}</AnimatePresence>
-    {dialog==='new'&&<Modal title="新建聊天" description="选择一台设备、创建群聊，或连接新的设备。" onClose={()=>setDialog(null)}><div className="action-list"><button onClick={()=>showPair()}><span className="action-icon"><UserRoundPlus size={22}/></span><span><strong>连接新设备</strong><small>交换配对码，建立信任</small></span><ChevronRight size={18}/></button><button onClick={()=>setDialog('group')}><span className="action-icon"><Users size={22}/></span><span><strong>新建群聊</strong><small>和多台设备共同聊天</small></span><ChevronRight size={18}/></button><button onClick={()=>setDialog('multi')}><span className="action-icon"><Send size={21}/></span><span><strong>发送至多个设备</strong><small>分别发送独立消息</small></span><ChevronRight size={18}/></button></div>{snapshot.peers.some(p=>p.trusted)&&<><div className="section-row"><h2>可信设备</h2></div><div className="action-list">{snapshot.peers.filter(p=>p.trusted).map(p=><button key={p.id} onClick={()=>choose(p.id)}><Avatar id={p.id} name={p.name} size={40}/><span><strong>{p.name}</strong><small>{discovered(p.id)?'附近发现':'未发现广播'}</small></span><ChevronRight size={18}/></button>)}</div></>}</Modal>}
-    {dialog==='pair'&&<PairDialog initialIp={pairIp} onClose={()=>setDialog(null)} onPaired={id=>{setDialog(null);choose(id)}}/>}
+    {dialog==='new'&&<Modal title="新建聊天" description="选择一台设备、创建群聊，或连接新的设备。" onClose={()=>setDialog(null)}><div className="action-list"><button onClick={()=>showPair()}><span className="action-icon"><UserRoundPlus size={22}/></span><span><strong>连接新设备</strong><small>查找附近设备，核对六位数字</small></span><ChevronRight size={18}/></button><button onClick={()=>setDialog('group')}><span className="action-icon"><Users size={22}/></span><span><strong>新建群聊</strong><small>和多台设备共同聊天</small></span><ChevronRight size={18}/></button><button onClick={()=>setDialog('multi')}><span className="action-icon"><Send size={21}/></span><span><strong>发送至多个设备</strong><small>分别发送独立消息</small></span><ChevronRight size={18}/></button></div>{snapshot.peers.some(p=>p.trusted)&&<><div className="section-row"><h2>可信设备</h2></div><div className="action-list">{snapshot.peers.filter(p=>p.trusted).map(p=><button key={p.id} onClick={()=>choose(p.id)}><Avatar id={p.id} name={p.name} size={40}/><span><strong>{p.name}</strong><small>{discovered(p.id)?'附近发现':'未发现广播'}</small></span><ChevronRight size={18}/></button>)}</div></>}</Modal>}
+    {dialog==='pair'&&<Modal title={pairing.selectedId||pairing.starting?'安全配对':'连接设备'} description={pairing.selectedId||pairing.starting?'双方核对同一组数字后，即可开始发送消息和文件。':'在另一台设备打开 LanPeer，选择设备即可连接。'} onClose={()=>void dismissPair()}>
+      {pairing.selectedId||pairing.starting?<PairSessionBody controller={pairing} onClose={()=>void dismissPair()}/>:<NearbyPairing controller={pairing} onLegacy={()=>setDialog('legacy-pair')} onChat={id=>{pairing.reset();endPair(()=>choose(id))}}/>}
+    </Modal>}
+    {dialog==='legacy-pair'&&<PairDialog initialIp="" onClose={()=>endPair()} onPaired={id=>endPair(()=>choose(id))}/>}
     {dialog==='group'&&<GroupDialog snapshot={snapshot} onClose={()=>setDialog(null)} onCreated={id=>{setDialog(null);choose(id)}}/>}
     {dialog==='multi'&&<MultiDialog snapshot={snapshot} onClose={()=>setDialog(null)} report={action.setToast}/>}
   </main>
@@ -442,7 +496,7 @@ function PairDialog({initialIp,onClose,onPaired}:{initialIp:string;onClose:()=>v
   const ownId=useData(s=>s.snapshot.id);const [own,setOwn]=useState('');const [addresses,setAddresses]=useState<string[]>([]);const [code,setCode]=useState('');const [ip,setIp]=useState(initialIp);const [preview,setPreview]=useState<PairPreview|null>(null);const [compared,setCompared]=useState(false);const {run,working,toast,setToast}=useAction();
   useEffect(()=>{if(native){void call<string>('pairing_code').then(setOwn).catch(e=>setToast(String(e)));void call<string[]>('local_addresses').then(setAddresses).catch(()=>{})}},[setToast]);
   const invalid=()=>{setPreview(null);setCompared(false)};
-  return <Modal title="连接设备" description="在另一台设备也打开 LanPeer，交换配对码并核对身份。" onClose={onClose} wide>
+  return <Modal title="旧版手动配对" description="仅用于不支持六位数字配对的旧版本。双方必须独立核对完整设备指纹。" onClose={onClose} wide>
     <section className="pair-own"><div className="section-row"><h3><span className="step-number">1</span> 分享本机配对码</h3><button className="text-button" onClick={()=>{if(own)void navigator.clipboard.writeText(own).catch(()=>setToast('请手动复制文本框内容'))}}><Copy size={15}/>复制</button></div><textarea readOnly value={own||'安装版启动后生成'} rows={3} onFocus={e=>e.target.select()}/><small>本机局域网 IP：{addresses.join(" · ")||"未检测到私有 IPv4 地址"}</small><small>请通过可信方式交给另一台设备，并在对方也执行配对。</small>{ownId&&<details className="identity-details"><summary>查看本机完整指纹</summary><code>{ownId.match(/.{1,8}/g)?.join(" ")}</code></details>}</section>
     <div className="section-row pair-step"><h3><span className="step-number">2</span> 输入对方信息</h3></div><label className="field">对方配对码<textarea rows={3} value={code} onChange={e=>{setCode(e.target.value);invalid()}} placeholder="LP1.…"/></label>
     <label className="field">对方局域网 IP<input value={ip} onChange={e=>{setIp(e.target.value);invalid()}} placeholder="192.168.1.20 / 100.64.x.x"/></label>
@@ -472,12 +526,12 @@ function Chat({active,conversation,snapshot,onBack,onMulti,report}:{active:boole
   useEffect(()=>{const id=rows.at(-1)?.message.id;if(id&&(!attachedRef.current||(id!==lastId.current&&stickToBottom.current))){virtual.scrollToIndex(rows.length-1,{align:'end'});attachedRef.current=true}lastId.current=id||''},[rows.length,rows.at(-1)?.message.id,virtual]);
   useEffect(()=>{draftCache.set(conversation.id,draft);if(!draft)draftCache.delete(conversation.id);const input=textarea.current;if(input){input.style.height='auto';input.style.height=Math.min(134,input.scrollHeight)+'px'}},[draft,conversation.id]);
   useEffect(()=>{if(showSearch)searchInput.current?.focus()},[showSearch]);
-  useEffect(()=>{const handler=(e:globalThis.KeyboardEvent)=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='f'){e.preventDefault();setShowSearch(true)}else if(e.key==='Escape'&&showSearch){setShowSearch(false);setSearch('')}};window.addEventListener('keydown',handler);return()=>window.removeEventListener('keydown',handler)},[showSearch]);
+  useEffect(()=>{const handler=(e:globalThis.KeyboardEvent)=>{if(document.querySelector('[role=dialog]'))return;if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='f'){e.preventDefault();setShowSearch(true)}else if(e.key==='Escape'&&showSearch){setShowSearch(false);setSearch('')}};window.addEventListener('keydown',handler);return()=>window.removeEventListener('keydown',handler)},[showSearch]);
   const onScroll=()=>{const el=scroll.current;if(!el)return;const near=el.scrollHeight-el.scrollTop-el.clientHeight<100;stickToBottom.current=near;setAtBottom(near)};
   useEffect(()=>{const el=scroll.current;if(!el)return;let frame=0;let height=el.clientHeight;const observer=new ResizeObserver(()=>{const changed=height!==el.clientHeight;height=el.clientHeight;if(changed&&stickToBottom.current&&rows.length){cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{if(stickToBottom.current)el.scrollTop=el.scrollHeight})}});observer.observe(el);return()=>{observer.disconnect();cancelAnimationFrame(frame)}},[rows.length,virtual]);
   const jumpBottom=()=>{stickToBottom.current=true;virtual.scrollToIndex(rows.length-1,{align:'end'});setAtBottom(true)};
 
-  const send=async(e?:FormEvent)=>{e?.preventDefault();if(!draft.trim()||loading||!native)return;watchMotionBudget();flightCancel.current?.();const text=draft;const r=textarea.current?.getBoundingClientRect();const origin=r?{x:r.x+3,y:r.y-2}:null;setLoading(true);try{const messageId=await call<string>('send_text',{conversation:conversation.id,text});setFreshMessage(messageId);setSendPulse(v=>v+1);setDraft('');attachedRef.current=false;await history();if(origin&&!reduced&&activeRef.current&&scroll.current){flightCancel.current?.();flightCancel.current=travelMessage(origin,messageId,scroll.current);}await refresh()}catch(e){report(String(e))}finally{setLoading(false)}};
+  const send=async(e?:FormEvent)=>{e?.preventDefault();if(!draft.trim()||loading||!native)return;watchMotionBudget();flightCancel.current?.();const text=draft;const r=textarea.current?.getBoundingClientRect();const origin=r?{x:r.x+3,y:r.y-2}:null;setLoading(true);try{const messageId=await call<string>('send_text',{conversation:conversation.id,text});setFreshMessage(messageId);setSendPulse(v=>v+1);setDraft('');attachedRef.current=false;await history();if(origin&&!reduced&&getAppearance().style==='ink'&&activeRef.current&&scroll.current){flightCancel.current?.();flightCancel.current=travelMessage(origin,messageId,scroll.current);}await refresh()}catch(e){report(String(e))}finally{setLoading(false)}};
   const stageFiles=useCallback((items:PendingAttachment[])=>{
       if(!activeRef.current||!items.length||sendBusy.current)return;
       const current=pendingRef.current,known=new Set(current.flatMap(x=>x.path?[x.path]:[]));
@@ -562,7 +616,7 @@ function Chat({active,conversation,snapshot,onBack,onMulti,report}:{active:boole
     </form>
     {remove&&<Modal title="删除本地消息" description="仅删除本机聊天记录，不会撤回对方设备已经收到的内容。未完成的发送需要先取消。" onClose={()=>setRemove(null)}>{remove.owned&&remove.localFile&&<label className="check-label"><input type="checkbox" checked={deleteOwned} onChange={e=>setDeleteOwned(e.target.checked)}/>同时删除 LanPeer 保存的附件副本</label>}<div className="dialog-footer"><button className="secondary" onClick={()=>setRemove(null)}>取消</button><button className="danger" onClick={async()=>{try{await call('delete_message',{id:remove.message.id,deleteOwnedFile:deleteOwned});older.current=older.current.filter(x=>x.message.id!==remove.message.id);rememberHistory(conversation.id,(historyCache.get(conversation.id)||[]).filter(x=>x.message.id!==remove.message.id));setRows(v=>v.filter(x=>x.message.id!==remove.message.id));setRemove(null);await history();await refresh()}catch(e){report(String(e))}}}>删除</button></div></Modal>}
     {avatarEdit&&<AvatarEditor targetId={conversation.id} name={title} group={conversation.group} onClose={()=>setAvatarEdit(false)}/>}
-    {details&&<Modal title={title} description={conversation.group?'固定成员名单由群发起者签名，各设备独立保存聊天记录。':'设备只有在双方确认指纹后才允许通信。'} onClose={()=>setDetails(false)}>{group?<div className="pick-list">{group.members.map(id=><div className="pick-row" key={id}><Avatar id={id} name={id===snapshot.id?snapshot.settings.name:snapshot.peers.find(p=>p.id===id)?.name||id.slice(0,8)} size={32}/><span>{id===snapshot.id?'本机':snapshot.peers.find(p=>p.id===id)?.name||id.slice(0,12)} {id===group.owner?'（发起者）':''}</span></div>)}</div>:<code className="fingerprint">{conversation.id}</code>}<div className="dialog-footer"><button className="secondary" onClick={()=>{setDetails(false);setAvatarEdit(true)}}>自定义本地头像</button><button className="secondary" onClick={()=>setDetails(false)}>关闭</button></div></Modal>}
+    {details&&<Modal title={title} description={conversation.group?'固定成员名单由群发起者签名，各设备独立保存聊天记录。':'设备只有在双方核对身份后才允许通信。'} onClose={()=>setDetails(false)}>{group?<div className="pick-list">{group.members.map(id=><div className="pick-row" key={id}><Avatar id={id} name={id===snapshot.id?snapshot.settings.name:snapshot.peers.find(p=>p.id===id)?.name||id.slice(0,8)} size={32}/><span>{id===snapshot.id?'本机':snapshot.peers.find(p=>p.id===id)?.name||id.slice(0,12)} {id===group.owner?'（发起者）':''}</span></div>)}</div>:<code className="fingerprint">{conversation.id}</code>}<div className="dialog-footer"><button className="secondary" onClick={()=>{setDetails(false);setAvatarEdit(true)}}>自定义本地头像</button><button className="secondary" onClick={()=>setDetails(false)}>关闭</button></div></Modal>}
   </>
 }
 function MessageBubble({row,fresh,snapshot,grouped,groupChat,onRemove,report}:{row:MessageView;fresh:boolean;snapshot:Snapshot;grouped:boolean;groupChat:boolean;onRemove:()=>void;report:(s:string)=>void}){
@@ -577,28 +631,28 @@ function MessageBubble({row,fresh,snapshot,grouped,groupChat,onRemove,report}:{r
   const copyFile=()=>{setMenu(false);void call('copy_attachment_file',{id:m.id}).then(()=>report('已复制文件，可粘贴到资源管理器或其他应用。')).catch(e=>report(String(e)))};
   const revealFile=()=>{setMenu(false);void call('reveal_attachment',{id:m.id}).catch(e=>report(String(e)))};
   const saveFile=async()=>{try{const path=await save({defaultPath:m.filename});if(path)await call('save_attachment',{id:m.id,path})}catch(e){report(String(e))}};
-  return <div className={'message-row '+(row.outgoing?'out':'in')+(grouped?' grouped':'')}>{!row.outgoing&&<span className={'message-avatar '+(grouped?'invisible':'')}><Avatar id={m.sender} name={name} size={36}/></span>}<div className="message-body">{groupChat&&!row.outgoing&&!grouped&&<div className="message-meta"><span>{name}</span></div>}<div data-message-id={m.id} className={'bubble '+(file?'file-bubble':'')+(fresh?' fresh-bubble':'')}><InkOutline kind={file?'file':row.outgoing?'out':'bubble'}/>
+  return <div className={'message-row '+(row.outgoing?'out':'in')+(grouped?' grouped':'')}>{!row.outgoing&&<span className={'message-avatar '+(grouped?'invisible':'')}><Avatar id={m.sender} name={name} size={36}/></span>}<div className="message-body">{groupChat&&!row.outgoing&&!grouped&&<div className="message-meta"><span>{name}</span></div>}<div data-message-id={m.id} className={'bubble '+(file?'file-bubble':'')+(fresh?' fresh-bubble':'')}><InkOutline kind={file?'file':row.outgoing?'out':'bubble'} seedKey={m.id}/>
     {file?<>{row.owned&&row.localFile&&image&&<img className={`media-preview${desktopExport?' native-file-drag':''}`} draggable={false} loading="lazy" src={convertFileSrc(row.localFile)} alt={m.filename} onPointerDown={dragFile} onPointerMove={dragMove} onPointerUp={()=>dragStart.current=null} onPointerCancel={()=>dragStart.current=null} onPointerLeave={()=>dragStart.current=null} onDragStart={e=>e.preventDefault()} onClick={()=>{if(performance.now()-draggedAt.current>500||draggedAt.current===0)openFile()}}/>}
     {row.owned&&row.localFile&&video&&<video className="media-preview" preload="metadata" controls src={convertFileSrc(row.localFile)}/>}
     <div className={`file-card${desktopExport?' native-file-drag':''}`} title={desktopExport?'按住文件卡片拖到资源管理器或其他支持的应用':undefined} onPointerDown={dragFile} onPointerMove={dragMove} onPointerUp={()=>dragStart.current=null} onPointerCancel={()=>dragStart.current=null} onPointerLeave={()=>dragStart.current=null} onDragStart={e=>e.preventDefault()}><span className="file-icon">{m.folderArchive?<Folder size={24}/>:image?<ImageIcon size={22}/>:<FileText size={23}/>}</span><div><strong title={m.filename}>{m.filename}</strong><small>{formatBytes(m.fileSize)} · {m.folderArchive?'文件夹归档':'原文件'}</small></div><IconButton title="打开本地文件" disabled={!fileLocal} onClick={openFile}><ExternalLink size={16}/></IconButton><IconButton title="另存为" disabled={!fileLocal} onClick={()=>void saveFile()}><Download size={17}/></IconButton></div>{single&&<div className="inline-transfer"><div className="transfer-indicator"><ProgressRing value={realPct} paused={single.status==='paused'}/><span>{single.status==='sending'?'正在发送':single.status==='paused'?'已暂停':single.status==='queued'?'等待连接':'未送达'}</span>{['queued','sending'].includes(single.status)?<IconButton title="暂停发送" onClick={()=>void control('pause')}><Pause size={18}/></IconButton>:['paused','rejected','cancelled'].includes(single.status)?<IconButton title="重新尝试发送" onClick={()=>void control('resume')}><Play size={18}/></IconButton>:null}</div><ProgressLine value={realPct} paused={single.status==='paused'}/><small>{formatBytes(single.sent)} / {formatBytes(single.total)} · 写入连接</small></div>}{queue.length>1&&<div className="inline-transfer">多设备传输 · {queue.length} 项未送达，请在传输页管理</div>}</>:<p>{m.text}</p>}
     </div><div className="bubble-footer"><span>{time(m.sentAt)}</span>{row.outgoing&&(row.delivered===row.recipients&&row.delivered>0?<CheckCheck size={14}/>:<Clock size={13}/>)}<span className="delivery-status">{messageStatus(row)}</span><IconButton title="消息操作" onClick={()=>setMenu(true)}><MoreHorizontal size={17}/></IconButton></div></div>{menu&&<Modal title="消息操作" description={file?m.filename:'仅操作本机聊天记录。'} onClose={()=>setMenu(false)}><div className="action-list">{desktopExport&&<><button onClick={copyFile}><span className="action-icon"><Copy size={20}/></span><span>复制文件到剪贴板</span></button><button onClick={revealFile}><span className="action-icon"><FolderOpen size={20}/></span><span>打开文件位置</span></button></>}{!file&&<button onClick={()=>{void navigator.clipboard.writeText(m.text).then(()=>report('已复制')).catch(()=>report('无法访问剪贴板'));setMenu(false)}}><span className="action-icon"><Copy size={20}/></span><span>复制文本</span></button>}<button className="destructive-action" onClick={()=>{setMenu(false);onRemove()}}><span className="action-icon"><Trash2 size={20}/></span><span>删除本地消息</span></button></div></Modal>}{confirmOpen&&<Modal title="打开潜在可执行文件" description="这个文件可能执行代码或启动安装器。仅在你信任来源且确认文件安全时继续；接收并不代表安全。" onClose={()=>setConfirmOpen(false)}><div className="dialog-footer"><button className="secondary" onClick={()=>setConfirmOpen(false)}>取消</button><button className="danger" onClick={()=>{setConfirmOpen(false);void call('open_attachment',{id:m.id,allowRisky:true}).catch(e=>report(String(e)))}}>仍然打开</button></div></Modal>}</div>
 }
-function Devices({snapshot,onPair,onChat,report}:{snapshot:Snapshot;onPair:(ip?:string)=>void;onChat:(id:string)=>void;report:(s:string)=>void}){
+function Devices({snapshot,onPair,onChat,onSettings,report}:{snapshot:Snapshot;onPair:(device?:Discovery)=>void;onChat:(id:string)=>void;onSettings:()=>void;report:(s:string)=>void}){
   const nearby=useData(s=>s.nearby);const warning=useData(s=>s.discoveryError);const refreshDevices=useData(s=>s.refreshDevices);const refresh=useData(s=>s.refresh);
   const [edit,setEdit]=useState<{id:string;ip:string;port:string}|null>(null);const [deviceMenu,setDeviceMenu]=useState<string|null>(null);
   const pending=nearby.filter(d=>!snapshot.peers.some(p=>p.id===d.id&&p.trusted));const [revoke,setRevoke]=useState<string|null>(null);
-  const showAddress=(d:Discovery)=>d.address+':'+d.port;
-  return <><div className="page-heading"><div><h1>设备</h1><p>连接和管理可信设备。</p></div><button className="primary" onClick={()=>onPair()}><Plus size={18}/>手动配对</button></div>
-    <div className="info-panel"><div className="info-icon"><ShieldCheck size={24}/></div><div><h3>{snapshot.settings.name}</h3><p>本机 · 端口 {snapshot.port}</p><code title={snapshot.id}>{snapshot.id?snapshot.id.slice(0,12)+'…'+snapshot.id.slice(-8):'安装版启动后生成设备指纹'}</code></div><button className="secondary" onClick={()=>onPair()}><Link2 size={17}/>配对码</button></div>
+  const labels=[{id:snapshot.id,name:snapshot.settings.name},...nearby.filter(d=>d.id!==snapshot.id),...snapshot.peers.filter(p=>!nearby.some(d=>d.id===p.id))];
+  return <><div className="page-heading"><div><h1>设备</h1><p>连接和管理可信设备。</p></div><button className="primary" onClick={()=>onPair()}><Plus size={18}/>连接设备</button></div>
+    <div className="info-panel"><div className="info-icon"><ShieldCheck size={24}/></div><div><h3>{displayDeviceName(snapshot.id,snapshot.settings.name,labels)}</h3><p>本机 · 局域网设备</p></div><button className="secondary" onClick={onSettings}>更改名称</button></div>
     <div className="section-row"><h2>可信设备 <span className="count">{snapshot.peers.length}</span></h2></div>
-    <div className="device-grid">{snapshot.peers.map(p=><article className="device-card" key={p.id}><Avatar id={p.id} name={p.name}/><button type="button" className="device-info" onClick={()=>p.trusted?onChat(p.id):onPair()}><strong>{p.name}</strong><small>{p.address} · {nearby.some(d=>d.id===p.id)?"附近发现":"未发现广播"}</small><span className="verified"><ShieldCheck size={13}/>{p.trusted?"已核对身份":"已撤销信任"}</span></button><div className="device-actions"><IconButton title="打开对话" disabled={!p.trusted} onClick={()=>onChat(p.id)}><MessageCircle size={20}/></IconButton><IconButton title="设备操作" onClick={()=>setDeviceMenu(p.id)}><MoreHorizontal size={22}/></IconButton></div></article>)}</div>
-    {!snapshot.peers.length&&<div className="quiet-empty">尚未配对设备。双方交换配对码后，即使设备更换网络也可更新地址继续使用。</div>}
+    <div className="device-grid">{snapshot.peers.map(p=><article className="device-card" key={p.id}><Avatar id={p.id} name={p.name}/><button type="button" className="device-info" onClick={()=>p.trusted?onChat(p.id):onPair(nearby.find(d=>d.id===p.id))}><strong>{displayDeviceName(p.id,p.name,labels)}</strong><small>{nearby.some(d=>d.id===p.id)?"附近发现":"未发现广播"}</small><span className="verified"><ShieldCheck size={13}/>{p.trusted?"已核对身份":"已撤销信任"}</span></button><div className="device-actions"><IconButton title="打开对话" disabled={!p.trusted} onClick={()=>onChat(p.id)}><MessageCircle size={20}/></IconButton><IconButton title="设备操作" onClick={()=>setDeviceMenu(p.id)}><MoreHorizontal size={22}/></IconButton></div></article>)}</div>
+    {!snapshot.peers.length&&<div className="quiet-empty">尚未连接设备。选择附近设备并核对六位数字后，即可发送文件与消息。</div>}
     <div className="section-row"><h2>附近设备 <span className="count">{pending.length}</span></h2><button className="text-button" onClick={()=>void refreshDevices()}><RefreshCw size={15}/>刷新</button></div>
-    {warning&&<div className="inline-error">{warning}，仍可手动输入 IP 配对。</div>}
-    {pending.map(d=><div className="nearby-row" key={d.id}><Avatar id={d.id} name={d.name} size={36}/><div><strong>{d.name}</strong><small>{showAddress(d)} · 未验证</small></div><button className="secondary" onClick={()=>onPair(d.address)}>配对</button></div>)}
-    {!pending.length&&<div className="quiet-empty"><WifiOff size={18}/>暂时没有新的设备广播。请确认双方处于同一网络并开启 LanPeer。</div>}
+    {warning&&<div className="inline-error">附近发现暂时不可用，可以刷新或使用高级连接。</div>}
+    {pending.map(d=><div className="nearby-row" key={d.id}><Avatar id={d.id} name={d.name} size={36}/><div><strong>{displayDeviceName(d.id,d.name,labels)}</strong><small>附近可连接 · 尚未验证</small></div><button className="primary" onClick={()=>onPair(d)} aria-label={`连接 ${displayDeviceName(d.id,d.name,labels)}`}>连接</button></div>)}
+    {!pending.length&&<div className="quiet-empty"><WifiOff size={18}/>暂时没有新的设备。请确认双方处于同一局域网并开启 LanPeer；若 Windows 防火墙询问，请仅允许专用网络访问。</div>}
     {deviceMenu&&<Modal title={snapshot.peers.find(p=>p.id===deviceMenu)?.name||'设备'} description="管理设备连接和信任状态。" onClose={()=>setDeviceMenu(null)}><div className="action-list"><button disabled={!snapshot.peers.find(p=>p.id===deviceMenu)?.trusted} onClick={()=>{const found=nearby.find(d=>d.id===deviceMenu);setEdit({id:deviceMenu,ip:found?.address||'',port:String(found?.port||45455)});setDeviceMenu(null)}}><span className="action-icon"><Link2 size={20}/></span><span>更新设备地址</span><ChevronRight size={18}/></button><button disabled={!snapshot.peers.find(p=>p.id===deviceMenu)?.trusted} onClick={()=>{setRevoke(deviceMenu);setDeviceMenu(null)}} className="destructive-action"><span className="action-icon"><ShieldCheck size={20}/></span><span>撤销信任</span><ChevronRight size={18}/></button></div></Modal>}
-    {revoke&&<Modal title="撤销设备信任" description="以后该设备将无法与本机建立认证连接。历史保留，待发队列取消；重新连接需要再次核对配对码。" onClose={()=>setRevoke(null)}><div className="dialog-footer"><button className="secondary" onClick={()=>setRevoke(null)}>取消</button><button className="danger" onClick={async()=>{try{await call('revoke_peer',{id:revoke});await refresh();setRevoke(null)}catch(e){report(String(e))}}}>撤销信任</button></div></Modal>}
+    {revoke&&<Modal title="撤销设备信任" description="以后该设备将无法与本机建立认证连接。历史保留，待发队列取消；重新连接需要再次核对六位数字或完整设备指纹。" onClose={()=>setRevoke(null)}><div className="dialog-footer"><button className="secondary" onClick={()=>setRevoke(null)}>取消</button><button className="danger" onClick={async()=>{try{await call('revoke_peer',{id:revoke});await refresh();setRevoke(null)}catch(e){report(String(e))}}}>撤销信任</button></div></Modal>}
     {edit&&<Modal title="更新设备地址" description="保存新地址不会改变已信任的证书指纹。支持私有地址及 CGNAT 虚拟局域网。" onClose={()=>setEdit(null)}><label className="field">IP<input value={edit.ip} onChange={e=>setEdit({...edit,ip:e.target.value})}/></label><label className="field">端口<input type="number" min="1" max="65535" value={edit.port} onChange={e=>setEdit({...edit,port:e.target.value})}/></label><div className="dialog-footer"><button className="secondary" onClick={()=>setEdit(null)}>取消</button><button className="primary" onClick={async()=>{try{await call('update_peer_ip',{id:edit.id,ip:edit.ip,port:Number(edit.port)});await refresh();setEdit(null)}catch(e){report(String(e))}}}>保存</button></div></Modal>}
   </>
 }
@@ -606,7 +660,7 @@ function ProgressLine({value,paused=false}:{value:number;paused?:boolean}){
  const reduced=useReducedMotion(), ink=useRef<SVGPathElement>(null), nib=useRef<SVGCircleElement>(null);
  const p=Math.max(0,Math.min(100,Number.isFinite(value)?value:0));
  const live=useRef(p/100), raf=useRef(0);
- const d="M3 10 C36 10 53 5 76 7 S111 9 134 7 S167 8 197 3";
+ const d=useAppearance().style==='rounded'?"M3 7 H197":"M3 10 C36 10 53 5 76 7 S111 9 134 7 S167 8 197 3";
  useLayoutEffect(()=>{
    const line=ink.current,point=nib.current;if(!line||!point)return;
    const from=live.current,to=p/100;const start=performance.now(),len=line.getTotalLength();
@@ -614,7 +668,7 @@ function ProgressLine({value,paused=false}:{value:number;paused?:boolean}){
    if(reduced||paused||Math.abs(from-to)<.0001){draw(to);return}
    draw(from);const tick=(t:number)=>{const f=Math.max(0,Math.min(1,(t-start)/170));const smooth=1-Math.pow(1-f,2);draw(from+(to-from)*smooth);if(f<1)raf.current=requestAnimationFrame(tick)};
    raf.current=requestAnimationFrame(tick);return()=>cancelAnimationFrame(raf.current);
- },[p,reduced,paused]);
+ },[p,reduced,paused,d]);
  return <svg className={'sketch-progress traced-progress'+(paused?' paused':'')} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(p)} viewBox="0 0 200 14" preserveAspectRatio="none"><path d={d} className="progress-track-line" fill="none" vectorEffect="non-scaling-stroke"/><path ref={ink} d={d} pathLength="1" strokeDasharray={`${p/100} 1`} className="progress-ink" fill="none" vectorEffect="non-scaling-stroke"/><circle ref={nib} r="2.25" fill="var(--accent)" stroke="var(--paper)" strokeWidth=".6" vectorEffect="non-scaling-stroke"/></svg>
 }
 function ProgressRing({value,paused=false}:{value:number;paused?:boolean}){const reduced=useReducedMotion();const p=Math.max(0,Math.min(100,Number.isFinite(value)?value:0));return <span className="sketch-ring"><svg viewBox="0 0 56 56" aria-hidden="true"><circle cx="28" cy="28" r="24" fill="none" className="progress-track-line"/><motion.circle cx="28" cy="28" r="24" transform="rotate(-90 28 28)" fill="none" className="progress-ink" initial={false} animate={{pathLength:p/100}} transition={{duration:reduced||paused?0:.19,ease:'easeOut'}}/></svg><strong>{Math.round(p)}%</strong></span>}
@@ -648,15 +702,30 @@ function Transfers({snapshot,report}:{snapshot:Snapshot;report:(s:string)=>void}
  {!snapshot.outbox.length&&<div className="quiet-empty"><CheckCheck size={18}/>没有待发送任务。</div>}
  </>
 }
-function SettingsPage({snapshot,report,theme,setTheme}:{snapshot:Snapshot;report:(s:string)=>void;theme:'light'|'dark';setTheme:(s:'light'|'dark')=>void}){
+function SettingsPage({snapshot,report}:{snapshot:Snapshot;report:(s:string)=>void}){
  const motionPref=useMotionPreference();const limited=useReducedMotion();
- const [avatarOpen,setAvatarOpen]=useState(false);const [name,setName]=useState(snapshot.settings.name);const [auto,setAuto]=useState(snapshot.settings.autoReceive);const [max,setMax]=useState(String(snapshot.settings.maxReceiveBytes/1024**3));const [saved,setSaved]=useState(false);const refresh=useData(s=>s.refresh);
- const apply=async()=>{try{const settings:Settings={name:name.trim(),autoReceive:auto,maxReceiveBytes:Math.round(Number(max)*1024**3)};await call('save_settings',{settings});await refresh();setSaved(true);setTimeout(()=>setSaved(false),2000)}catch(e){report(String(e))}};
+ const [avatarOpen,setAvatarOpen]=useState(false);const [name,setName]=useState(snapshot.settings.name);const [auto,setAuto]=useState(snapshot.settings.autoReceive);const [max,setMax]=useState(String(snapshot.settings.maxReceiveBytes/1024**3));const [saving,setSaving]=useState<'name'|'transfer'|null>(null);const refresh=useData(s=>s.refresh);
+ const editedName=useRef(false),editedTransfer=useRef(false),saveBusy=useRef(false);
+ useEffect(()=>{if(!editedName.current)setName(snapshot.settings.name);if(!editedTransfer.current){setAuto(snapshot.settings.autoReceive);setMax(String(snapshot.settings.maxReceiveBytes/1024**3))}},[snapshot.settings.name,snapshot.settings.autoReceive,snapshot.settings.maxReceiveBytes]);
+ const validName=name.trim().length>0&&new TextEncoder().encode(name.trim()).length<=128;
+ const maxNumber=Number(max),validMax=max.trim()!==''&&Number.isFinite(maxNumber)&&maxNumber>=0&&maxNumber<=128;
+ const apply=async(section:'name'|'transfer')=>{
+   if(!native||saveBusy.current||!snapshot.id||section==='name'&&!validName||section==='transfer'&&!validMax)return;
+   saveBusy.current=true;setSaving(section);
+   try{
+     // Refresh authoritative settings so one category cannot overwrite a pending edit in the other.
+     const latest=await call<Snapshot>('snapshot'),settings:Settings={...latest.settings,...(section==='name'?{name:name.trim()}:{autoReceive:auto,maxReceiveBytes:Math.round(maxNumber*1024**3)})};
+     await call('save_settings',{settings});
+     if(section==='name')editedName.current=false;else editedTransfer.current=false;
+     await refresh();report(section==='name'?'设备名称已保存。':'传输设置已保存。');
+   }catch(e){report(String(e))}finally{saveBusy.current=false;setSaving(null)}
+ };
  const backup=async()=>{try{const parent=await open({directory:true,multiple:false});if(typeof parent!=='string')return;const path=await join(parent,`LanPeer-backup-${new Date().toISOString().replace(/[:.]/g,'-')}`);await call('export_backup',{path});report('历史数据库及受管附件已导出；不包含身份私钥。')}catch(e){report(String(e))}};
- return <><div className="page-heading"><div><h1>设置</h1><p>管理本机、外观及存储。</p></div></div>
- <div className="settings-card"><h2>我的设备</h2><div className="profile-avatar-setting"><Avatar id={snapshot.id} name={snapshot.settings.name} size={60}/><div><strong>本机头像</strong><p>原色图片 · 仅本机显示</p></div><button className="secondary" disabled={!snapshot.id} onClick={()=>setAvatarOpen(true)}>更换头像</button></div>{avatarOpen&&<AvatarEditor targetId={snapshot.id} name={snapshot.settings.name} own onClose={()=>setAvatarOpen(false)}/>}<label className="field">显示名称<input value={name} onChange={e=>setName(e.target.value)} maxLength={64}/></label><p className="muted">设备指纹由本机证书生成；更改名称不会改变身份。</p></div>
- <div className="settings-card"><h2>接收与存储</h2><label className="toggle-row"><div><strong>自动接收可信设备的文件</strong><p>关闭后，附件会等待你在传输中心批准。</p></div><input type="checkbox" role="switch" checked={auto} onChange={e=>setAuto(e.target.checked)}/></label><label className="field">单个接收文件最大大小（GB，二进制）<input type="number" min="0" max="128" step="0.5" value={max} onChange={e=>setMax(e.target.value)}/></label><div className="dialog-footer"><button className="primary" onClick={()=>void apply()} disabled={!native||!name.trim()||!Number.isFinite(Number(max))||Number(max)<0||Number(max)>128}>{saved?<Check size={17}/>:null}{saved?'已保存':'保存设置'}</button></div></div>
- <div className="settings-card"><h2>外观</h2><div className="theme-options"><button className={'theme-card '+(theme==='light'?'selected':'')} onClick={()=>setTheme('light')}><Sun size={22}/>浅色</button><button className={'theme-card '+(theme==='dark'?'selected':'')} onClick={()=>setTheme('dark')}><Moon size={22}/>深色</button></div><div className="motion-setting"><div className="motion-setting-title"><strong>界面动效</strong><span className="motion-state">{motionPref==='none'?'已关闭':limited?'自动简化':'已开启'}</span></div><p>自动跟随系统及设备表现，也可完全关闭过渡和装饰动画。</p><div className="motion-choice" role="group" aria-label="界面动效"><button type="button" aria-pressed={motionPref==='auto'} className={motionPref==='auto'?'selected':''} onClick={()=>setMotionPreference('auto')}><span>自动</span>{motionPref==='auto'&&<Check size={17}/>}</button><button type="button" aria-pressed={motionPref==='none'} className={motionPref==='none'?'selected':''} onClick={()=>setMotionPreference('none')}><span>无动画</span>{motionPref==='none'&&<Check size={17}/>}</button></div><p className="motion-hint">仅影响本机显示，消息和文件传输不受影响。</p></div></div>
- <div className="settings-card"><h2>数据</h2><div className="setting-action"><FolderDown size={23}/><div><strong>导出本地历史备份</strong><p>导出数据库和已保存的附件副本；不会导出私钥或外部路径引用的文件。恢复工具仍待验证。</p></div><button className="secondary" disabled={!native} onClick={()=>void backup()}>导出</button></div></div>
- <div className="about"><ShieldCheck size={20}/><span>LanPeer 0.3.3 · 开发预览<br/>仅局域网 P2P，无中心服务。Android 后台及实机兼容性待验证。</span></div></>
+ return <><div className="page-heading"><div><h1>设置</h1><p>管理本机、外观、传输及本地数据。</p></div></div>
+ <section className="settings-card"><div className="settings-section-heading"><h2>我的设备</h2><span>本机身份</span></div><div className="profile-avatar-setting"><Avatar id={snapshot.id} name={snapshot.settings.name} size={60}/><div><strong>本机头像</strong><p>原色图片 · 仅本机显示</p></div><button className="secondary" disabled={!snapshot.id} onClick={()=>setAvatarOpen(true)}>更换头像</button></div>{avatarOpen&&<AvatarEditor targetId={snapshot.id} name={snapshot.settings.name} own onClose={()=>setAvatarOpen(false)}/>}<label className="field">显示名称<input value={name} onChange={e=>{editedName.current=true;setName(e.target.value)}} maxLength={64}/></label><p className="settings-help">设备指纹由本机证书生成；更改名称不会改变身份。</p><div className="settings-inline-actions"><button className="primary" disabled={!native||!snapshot.id||!validName||saving!==null} onClick={()=>void apply('name')}>{saving==='name'?'正在保存…':'保存设备名称'}</button></div></section>
+ <AppearanceSettings motion={motionPref} limited={limited} setMotion={setMotionPreference} onReset={()=>report('已恢复外观默认值；头像、传输设置和聊天记录未更改。')}/>
+ <section className="settings-card"><div className="settings-section-heading"><h2>接收与存储</h2><span>实际传输策略</span></div><label className="toggle-row"><div><strong>自动接收可信设备的文件</strong><p>关闭后，未超限的附件将在传输中心等待批准；不会影响文本消息接收。</p></div><input type="checkbox" role="switch" checked={auto} onChange={e=>{editedTransfer.current=true;setAuto(e.target.checked)}}/></label><label className="field">单个接收文件最大大小（GiB）<input type="number" inputMode="decimal" min="0" max="128" step="0.5" value={max} onChange={e=>{editedTransfer.current=true;setMax(e.target.value)}}/></label><p className="settings-help">1 GiB = 1024 MiB，范围 0–128；超过上限的附件不会接收。设为 0 时只允许空文件。</p><div className="settings-inline-actions"><button className="primary" disabled={!native||!snapshot.id||!validMax||saving!==null} onClick={()=>void apply('transfer')}>{saving==='transfer'?'正在保存…':'保存传输设置'}</button></div></section>
+ <section className="settings-card"><div className="settings-section-heading"><h2>连接</h2><span>只读状态</span></div><dl className="settings-facts"><dt>连接方式</dt><dd>局域网直连</dd><dt>本机服务端口</dt><dd>{snapshot.id?snapshot.port:'未连接'}</dd><dt>已信任设备</dt><dd>{snapshot.peers.filter(p=>p.trusted).length} 台</dd><dt>中心服务器</dt><dd>无需服务器</dd></dl><p className="settings-help">请在设备页面连接另一台设备。Android 后台、系统通知与开机启动尚未完整验证，因此此处不提供无效开关。</p></section>
+ <section className="settings-card"><div className="settings-section-heading"><h2>本地数据</h2><span>离线保留</span></div><div className="setting-action"><FolderDown size={23}/><div><strong>导出本地历史备份</strong><p>导出数据库和已保存的附件副本；不会导出私钥或外部路径引用的文件。恢复工具仍待验证。</p></div><button className="secondary" disabled={!native||android} onClick={()=>void backup()}>导出</button></div>{android&&<p className="settings-help">Android 文档目录备份适配尚未完成；可使用桌面导出功能。</p>}</section>
+ <div className="about"><ShieldCheck size={20}/><span>LanPeer 0.3.4 · 开发预览<br/>仅局域网 P2P，无中心服务。</span></div></>
 }

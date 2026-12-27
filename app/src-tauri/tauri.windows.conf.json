@@ -23,7 +23,9 @@
         "customLanguageFiles": {
           "SimpChinese": "windows/SimpChinese.nsh"
         },
-        "displayLanguageSelector": false
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
       }
     }
   }

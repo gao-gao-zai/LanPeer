@@ -26,6 +26,12 @@ for permission in ("INTERNET", "ACCESS_NETWORK_STATE", "ACCESS_WIFI_STATE", "CHA
     name = f"android.permission.{permission}"
     if name not in known:
         root.insert(0, ET.Element("uses-permission", {f"{{{ns}}}name": name}))
+# Support system launchers which prefer a dedicated round adaptive icon.
+application = root.find("application")
+if application is None:
+    raise RuntimeError("Android manifest application element missing")
+application.set(f"{{{ns}}}icon", "@mipmap/ic_launcher")
+application.set(f"{{{ns}}}roundIcon", "@mipmap/ic_launcher_round")
 # Keep the chat composer above the Android IME (no overlay or extra permission).
 for activity in root.findall("./application/activity"):
     if activity.get(f"{{{ns}}}name", "").endswith("MainActivity"):
@@ -49,3 +55,69 @@ source = Path("app/src-tauri/android/LanPeerDocumentsPlugin.kt")
 package = path.parent / "java/com/gaozai/lanpeer"
 package.mkdir(parents=True, exist_ok=True)
 copyfile(source, package / source.name)
+
+# Generate pinned Tauri CLI adaptive icons from the approved vector. Android
+# launcher masks use a separate porcelain background and centered foreground.
+import subprocess
+import tempfile
+with tempfile.TemporaryDirectory(prefix="lanpeer-icons-") as tmp:
+    subprocess.run(["npm", "run", "tauri", "--", "icon",
+                    "src-tauri/icons/icon-manifest.json", "-o", str(Path(tmp).resolve())],
+                   cwd="app", check=True)
+    from shutil import copytree
+    resources = path.parent / "res"
+    copytree(Path(tmp) / "android", resources, dirs_exist_ok=True)
+    adaptive = resources / "mipmap-anydpi-v26/ic_launcher.xml"
+    if not adaptive.exists():
+        raise RuntimeError("generated adaptive launcher icon absent")
+    copyfile(adaptive, adaptive.with_name("ic_launcher_round.xml"))
+    print("Installed LanPeer A adaptive, monochrome, and legacy launcher icons")
+
+# Android Wi-Fi multicast filtering can suppress raw mDNS even in foreground.
+# Use the existing normal CHANGE_WIFI_MULTICAST_STATE permission only while an
+# Activity is visible. Do not acquire a CPU/wake lock or background service.
+# https://developer.android.com/reference/android/net/wifi/WifiManager.MulticastLock
+activity_path = package / "MainActivity.kt"
+activity_source = activity_path.read_text()
+marker = "// LanPeer foreground discovery multicast lock"
+if marker not in activity_source:
+    if re.search(r"override\s+fun\s+on(?:Start|Stop)\s*\(", activity_source):
+        raise RuntimeError("Generated MainActivity lifecycle changed; integrate discovery lock explicitly")
+    lifecycle = '''
+    // LanPeer foreground discovery multicast lock
+    private var lanPeerDiscoveryLock: android.net.wifi.WifiManager.MulticastLock? = null
+
+    override fun onStart() {
+        super.onStart()
+        try {
+            if (lanPeerDiscoveryLock?.isHeld != true) {
+                val wifi = applicationContext.getSystemService(android.content.Context.WIFI_SERVICE)
+                    as? android.net.wifi.WifiManager
+                lanPeerDiscoveryLock = wifi?.createMulticastLock("lanpeer:foreground-discovery")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (_: Exception) {
+            // UDP discovery/manual numeric address remain available.
+            lanPeerDiscoveryLock = null
+        }
+    }
+
+    override fun onStop() {
+        try {
+            lanPeerDiscoveryLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+            // Activity/process teardown must not depend on Wi-Fi driver state.
+        } finally {
+            lanPeerDiscoveryLock = null
+            super.onStop()
+        }
+    }
+'''
+    updated, count = re.subn(r"(class\s+MainActivity\s*:\s*TauriActivity\(\)\s*\{)",
+                             lambda match: match.group(1) + lifecycle, activity_source, count=1)
+    if count != 1:
+        raise RuntimeError("Generated MainActivity shape changed; unable to add foreground lock")
+    activity_path.write_text(updated)
+    print("Android visible Activity holds/release multicast discovery lock")

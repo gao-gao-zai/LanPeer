@@ -4,7 +4,7 @@
 ```sh
 cargo test --locked -p lanpeer-core
 ```
-The tests start actual independent loopback listeners and TLS clients, use separate device certificates and SQLite data directories, and cover reciprocal trust, offline retry/restart, creator-offline group delivery, file approval/offset resumption/byte equality, folder, pasted file, backup and trust revocation. A file-resumption test seeds a known valid durable prefix to exercise the real offset negotiation; this is not a measured real-device network-loss test.
+The tests start actual independent loopback listeners and TLS clients, use separate device certificates and SQLite data directories, and cover fresh six-digit mutual confirmation, rejection/expiry, erroneous identities, legacy reciprocal trust, offline retry/restart, creator-offline group delivery, file approval/offset resumption/byte equality, folder, pasted file, backup and trust revocation. A file-resumption test seeds a known valid durable prefix to exercise the real offset negotiation; this is not a measured real-device network-loss test.
 
 ## UI
 ```sh
@@ -23,7 +23,7 @@ npm ci
 npm run tauri dev
 npm run tauri build -- --bundles nsis
 ```
-No production code-signing has been configured. Default local TCP 45455, UDP 45454, mDNS UDP 5353. Allow only trusted private profiles in Windows firewall. Do not automatically open router ports. Native startup uses the local application data folder; do not delete it to change identities. Tray menu is explicit; full tray/background and OS-level notifications require platform acceptance.
+CI exports unsigned executable and NSIS resources. The owner’s existing self-signed Windows Authenticode certificate is used only outside CI when preparing signed test packages; it is not CA-trusted, and Windows may warn. Never commit private signing material. Default local TCP 45455, UDP 45454, mDNS UDP 5353. Allow only trusted private profiles in Windows firewall. Do not automatically open router ports. Native startup uses the local application data folder; do not delete it to change identities. Tray menu is explicit; full tray/background and OS-level notifications require platform acceptance.
 
 ## Android native development
 Install JDK 17, Android SDK/NDK and Rust Android targets, export ANDROID_HOME/NDK_HOME:
@@ -34,10 +34,10 @@ npm run tauri android init -- --ci
 cd .. && python scripts/android-manifest.py && cd app
 npm run tauri android build -- --debug --apk --target aarch64 --ci
 ```
-For a development build, check generated manifest includes INTERNET and network-state permissions. The native Android adapter queries the user-selected URI for its original display name and streams the detached ContentResolver descriptor directly in Rust. Android imports always retain a private copy; ordinary document save-as streams to the system-selected destination. Folder tree URIs, Android backup export and system share still require native adaptation. Actual picker/provider permissions need real-device acceptance. Android background service is not implemented; network delivery cannot be guaranteed with process suspended. Debug APK is a test artifact. CI checks its signature and ABI, but its debug certificate may differ between runner instances. Before relying on stored history, choose a stable long-term Android signing and migration workflow; do not assume an ephemeral debug build can update over another one.
+For a development build, check generated manifest includes INTERNET and network-state permissions. The native Android adapter queries the user-selected URI for its original display name and streams the detached ContentResolver descriptor directly in Rust. Android imports always retain a private copy; ordinary document save-as streams to the system-selected destination. Folder tree URIs, Android backup export and system share still require native adaptation. Actual picker/provider permissions need real-device acceptance. Android background service is not implemented; network delivery cannot be guaranteed with process suspended. For distribution candidates, CI builds the unsigned release APK (omit --debug), verifies package ID/versionCode/target/ABI/non-debuggable status, and exports it for offline signing using the owner’s existing fixed Android release key. Do not put signing keys/passwords into the repo or CI. Debug builds can have a different certificate and cannot overwrite a release install. The foreground multicast lock uses the existing normal permission and is released when the Android Activity stops. The approved logo SVG is preserved, and the Android build generates and installs density-specific adaptive, round, monochrome and legacy launcher resources.
 
 ## Manual two-device acceptance checklist
-1. No Internet route; keep shared Wi-Fi. Launch both apps, exchange pairing codes securely, independently compare complete fingerprints on each device. Verify stranger not accepted without reciprocal trust.
+1. No Internet route; keep shared Wi-Fi. Launch both apps, select the other device in nearby discovery and compare all six digits displayed on both screens, then explicitly confirm on each. Verify one-sided confirmation, rejection and unexpected requests do not confer trust, and restart both apps to verify saved trust persists. If discovery is unavailable, try the advanced numeric IP option; use the legacy full-fingerprint/token exchange only with old versions.
 2. Send text in both directions; close/relaunch recipient and check local history/search remains; send with peer offline then observe automatic acknowledgement only once reachable.
 3. Pair three devices with each other. Create group, close creator. Other two send; return creator and verify its offline copy. Verify per-recipient status.
 4. Send a large file, interrupt network, resume; compare BLAKE3, then delete the original and verify retained local copy if enabled. Test trusted auto-receive on/off, pause/cancel, disk safety.

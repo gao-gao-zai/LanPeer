@@ -18,13 +18,22 @@ FIXTURE=r"""(() => {
  const msg=(i,sender,text,filename='',size=0,folder=false,offset=0)=>({rowId:i,conversation:phone,message:{id:'msg'+i,sender,groupId:'',sentAt:now-1000000+offset,text,filename,fileSize:size,fileHash:'',folderArchive:folder},localFile:filename?'/test/'+filename:null,owned:false,outgoing:sender===mine,delivered:sender===mine&&i!==7&&i!==6?1:0,recipients:1});
  let rows=[msg(1,phone,'在电脑上收到消息了吗？','','',false,0),msg(2,mine,'收到了！现在连接很稳定。','','',false,80000),msg(3,mine,'文件直接发原图就好。','','',false,100000),msg(4,phone,'会议记录.pdf','会议记录.pdf',1843200,false,230000),msg(5,phone,'发你看看，原文件在这里。','','',false,240000),msg(6,mine,'','原图资料.zip',452*1024*1024,false,470000),msg(7,mine,'等会儿再把素材同步过去。','','',false,500000)];
  const snap={id:mine,port:45455,settings:{name:'我的电脑',autoReceive:true,maxReceiveBytes:8589934592},peers,groups:[{id:group,title:'家庭设备',owner:mine,members:[mine,phone,pad]}],conversations,offers:[{id:'offer',sender:phone,name:'原图合集.zip',size:32000000,received:0,status:'pending'}],outbox:[{messageId:'tx',peerId:laptop,status:'sending',sent:2400000,error:'',name:'项目资料.zip',total:12000000},{messageId:'msg6',peerId:phone,status:'sending',sent:Math.round(452*1024*1024*.67),error:'',name:'原图资料.zip',total:452*1024*1024}]};
- window.__qaCalls=[];window.__qaClipboard={kind:"none"};window.__qaClipboardFailure=false;window.__qaFailPath=null;window.__qaEvents={};window.__qaCallbacks={};let nextCallback=100;window.__qaEmit=(event,payload)=>{for(const info of Object.values(window.__qaEvents))if(info.event===event)window.__qaCallbacks[info.handler]?.({event,payload,id:info.handler})};window.isTauri=true;window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
+ let pairSeq=0;let pairSessions=[];window.__qaPairStartError=false;
+ const newPeer='f'.repeat(64),incomingPeer='9'.repeat(64);
+ const newPair=(peerId,peerName,incoming=false,address='192.168.1.50:45455')=>({id:'pair-'+(++pairSeq),peerId,peerName,address,incoming,status:'compare',code:'042781',error:null,expiresAt:Date.now()+90000});
+ window.__qaPairIncoming=(name='访客电脑')=>{const p=newPair(incomingPeer,name,true,'192.168.1.90:45455');pairSessions.push(p);return p.id};
+ window.__qaPairFinish=(id,status)=>{const p=pairSessions.find(s=>s.id===id);if(!p)throw Error('unknown pairing fixture');p.status=status;if(status==='paired'&&!snap.peers.some(q=>q.id===p.peerId))snap.peers.push({id:p.peerId,name:p.peerName,address:p.address,trusted:true});};
+ window.__qaPairExpire=id=>{const p=pairSessions.find(s=>s.id===id);p.expiresAt=Date.now()-1;p.status='expired'};
+ window.__qaDiscoveries=null;window.__qaDiscoveryError=null;window.__qaCalls=[];window.__qaClipboard={kind:"none"};window.__qaClipboardFailure=false;window.__qaFailPath=null;window.__qaEvents={};window.__qaCallbacks={};let nextCallback=100;window.__qaEmit=(event,payload)=>{for(const info of Object.values(window.__qaEvents))if(info.event===event)window.__qaCallbacks[info.handler]?.({event,payload,id:info.handler})};window.isTauri=true;window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
  window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'},currentWebview:{label:'main',windowLabel:'main'}},transformCallback:cb=>{const id=nextCallback++;window.__qaCallbacks[id]=cb;return id},unregisterCallback:id=>{delete window.__qaCallbacks[id]},invoke:async(cmd,args={})=>{window.__qaCalls.push([cmd,args]);switch(cmd){
  case 'snapshot':return snap;
- case 'discoveries':return [[{id:phone,name:'我的手机',address:'192.168.1.24',port:45455},{id:'f'.repeat(64),name:'新设备',address:'192.168.1.50',port:45455}],null];
+ case 'discoveries':return [window.__qaDiscoveries||[{id:phone,name:'我的手机',address:'192.168.1.24',port:45455},{id:'f'.repeat(64),name:'新设备',address:'192.168.1.50',port:45455}],window.__qaDiscoveryError];
  case 'history':return (args.conversation===phone?rows:args.conversation===group?rows.slice(0,3):[]).filter(x=>!args.query||x.message.text.includes(args.query)||x.message.filename.includes(args.query));
  case 'send_text':rows.push(msg(rows.length+1,mine,args.text,'',0,false,600000));return rows.at(-1).message.id;
  case 'delete_message':rows=rows.filter(x=>x.message.id!==args.id);return null;
+ case 'pairing_sessions':return structuredClone(pairSessions);
+ case 'start_pairing':{if(window.__qaPairStartError)throw Error('fixture connection refused');const p=newPair(args.expectedId||newPeer,'新设备',false,args.address+':'+args.port);pairSessions.push(p);return structuredClone(p)}
+ case 'decide_pairing':{const p=pairSessions.find(s=>s.id===args.sessionId);if(!p||!['compare','connecting'].includes(p.status))throw Error('fixture invalid state');if(args.accept&&p.status!=='compare')throw Error('fixture not ready');p.status=args.accept?'waiting':'rejected';return null}
  case 'pairing_code':return 'LP1.QA_FIXTURE_ONLY_abcdefghijklmnopqrstuvwxyz0123456789';
  case 'local_addresses':return ['192.168.1.20'];
  case 'pairing_preview':return {name:'新设备',address:'192.168.1.50',id:'f'.repeat(64)};
@@ -162,10 +171,48 @@ def test_layout(page, width, height, mobile):
     page.get_by_text('可信设备',exact=False).first.wait_for()
     page.screenshot(path=str(OUT/f'{prefix}-devices.png'),animations='disabled')
     page.wait_for_timeout(350)
-    page.get_by_role('button',name='手动配对').click()
-    page.get_by_role('dialog').wait_for()
-    page.wait_for_timeout(350)
-    page.screenshot(path=str(OUT/f'{prefix}-pairing.png'),animations='disabled')
+    page.get_by_role('button',name='连接设备',exact=True).click()
+    dlg=page.get_by_role('dialog',name='连接设备');dlg.wait_for()
+    assert dlg.get_by_role('textbox',name='对方配对码').count()==0
+    assert dlg.get_by_role('textbox',name='对方局域网 IP').is_visible()==False
+    assert '192.168.1.50' not in dlg.inner_text()
+    page.screenshot(path=str(OUT/f'{prefix}-pairing-nearby.png'),animations='disabled')
+    dlg.get_by_role('button',name='连接 新设备').click()
+    verify=page.get_by_role('dialog',name='安全配对');verify.wait_for()
+    assert verify.get_by_label('配对码',exact=True).inner_text().replace(' ','')=='042781'
+    assert not page.evaluate("window.__qaCalls.some(x=>x[0]==='decide_pairing')")
+    assert page.evaluate("window.__qaCalls.some(x=>x[0]==='start_pairing'&&x[1].expectedId==='f'.repeat(64)&&x[1].address==='192.168.1.50'&&x[1].port===45455)")
+    page.screenshot(path=str(OUT/f'{prefix}-pairing-compare.png'),animations='disabled')
+    verify.get_by_role('button',name='不一致 / 拒绝').click()
+    verify.get_by_text('本次配对已取消或被拒绝',exact=False).wait_for()
+    assert page.evaluate("window.__qaCalls.some(x=>x[0]==='decide_pairing'&&x[1].accept===false)")
+    verify.get_by_role('button',name='返回附近设备').click()
+    dlg.get_by_role('button',name='连接 新设备').click()
+    verify.get_by_role('button',name='数字一致，确认').click()
+    verify.get_by_text('你已确认数字一致，等待另一台设备确认。').wait_for()
+    assert verify.get_by_role('button',name='数字一致，确认').count()==0
+    assert page.evaluate("window.__qaCalls.filter(x=>x[0]==='decide_pairing'&&x[1].accept===true).length===1")
+    assert page.evaluate("window.__qaCalls.filter(x=>x[0]==='decide_pairing'&&x[1].accept===true).every(x=>Object.keys(x[1]).sort().join(',')==='accept,sessionId')")
+    page.screenshot(path=str(OUT/f'{prefix}-pairing-waiting.png'),animations='disabled')
+    page.evaluate("window.__qaPairFinish(window.__qaCalls.filter(x=>x[0]==='decide_pairing').at(-1)[1].sessionId,'paired')")
+    verify.wait_for(state='hidden')
+    page.locator('.chat-header').get_by_text('新设备',exact=True).wait_for()
+    if mobile:page.get_by_role('button',name='返回会话').click()
+    page.get_by_role('navigation',name='主导航').get_by_role('button',name='设备',exact=True).click()
+    # Incoming requests can open from another page and are not auto-accepted.
+    page.get_by_role('navigation',name='主导航').get_by_role('button',name='传输',exact=True).click()
+    incoming=page.evaluate("window.__qaPairIncoming()")
+    verify.wait_for()
+    verify.get_by_text('访客电脑',exact=True).wait_for()
+    assert verify.get_by_label('配对码',exact=True).inner_text().replace(' ','')=='042781'
+    page.screenshot(path=str(OUT/f'{prefix}-pairing-incoming.png'),animations='disabled')
+    page.evaluate("id=>window.__qaPairExpire(id)",incoming)
+    verify.get_by_text('本次配对已超时，请重新发起。').wait_for()
+    verify.get_by_role('button',name='返回附近设备').click()
+    dlg.locator('.pair-advanced summary').click()
+    dlg.get_by_role('button',name='旧版手动配对').click()
+    page.get_by_role('dialog',name='旧版手动配对').wait_for()
+    page.screenshot(path=str(OUT/f'{prefix}-pairing-legacy.png'),animations='disabled')
     page.get_by_role('textbox',name='对方配对码').fill('LP1.QA_PEER_FIXTURE')
     page.get_by_role('textbox',name='对方局域网 IP').fill('192.168.1.50')
     page.get_by_role('button',name='检查对方身份').click()
@@ -213,6 +260,56 @@ def test_layout(page, width, height, mobile):
         page.screenshot(path=str(OUT/'desktop-narrow.png'),animations='disabled')
     assert not errors, errors
     print(prefix,'passed', len(page.evaluate('window.__qaCalls')), 'IPC fixture calls')
+def test_pair_edges(page,width,height,mobile):
+    page.add_init_script(FIXTURE)
+    errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
+    page.goto(BASE)
+    page.get_by_role('button',name='我的手机',exact=False).first.wait_for()
+    page.evaluate("window.__qaDiscoveries=[{id:'f'.repeat(64),name:'我的电脑',address:'192.168.1.50',port:45455}];window.__qaPairStartError=true")
+    nav=page.get_by_role('navigation',name='主导航')
+    nav.get_by_role('button',name='设备',exact=True).click()
+    page.get_by_role('button',name='连接设备',exact=True).click()
+    dlg=page.get_by_role('dialog',name='连接设备');dlg.wait_for()
+    dlg.get_by_role('button',name='连接 我的电脑 · FFFF').wait_for()
+    dlg.get_by_text('我的电脑 · AAAA',exact=True).wait_for()
+    dlg.get_by_role('button',name='连接 我的电脑 · FFFF').click()
+    dlg.get_by_text('fixture connection refused',exact=False).wait_for()
+    page.evaluate("window.__qaPairStartError=false;window.__qaDiscoveries=[];window.__qaDiscoveryError='fixture discovery unavailable'")
+    dlg.get_by_role('button',name='刷新').click()
+    dlg.get_by_text('暂未发现其他设备').wait_for()
+    assert '192.168.' not in dlg.inner_text()
+    dlg.locator('.pair-advanced summary').click()
+    dlg.get_by_role('textbox',name='对方局域网 IP').fill('192.168.1.50')
+    dlg.get_by_role('button',name='按地址连接').click()
+    verify=page.get_by_role('dialog',name='安全配对');verify.wait_for()
+    assert page.evaluate("window.__qaCalls.some(x=>x[0]==='start_pairing'&&x[1].expectedId===''&&x[1].address==='192.168.1.50')")
+    assert verify.get_by_label('配对码',exact=True).inner_text().replace(' ','')=='042781'
+    verify.get_by_role('button',name='数字一致，确认').scroll_into_view_if_needed()
+    assert verify.get_by_role('button',name='数字一致，确认').bounding_box()['y']<height
+    assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
+    page.screenshot(path=str(OUT/f'pairing-{width}x{height}-compare.png'),animations='disabled')
+    # Native hardware back maps to WebView history pop; test the actual history event path.
+    page.evaluate('history.back()')
+    verify.wait_for(state='hidden')
+    assert page.evaluate("window.__qaCalls.some(x=>x[0]==='decide_pairing'&&x[1].accept===false)")
+    nav.get_by_role('button',name='聊天',exact=True).click()
+    page.get_by_role('button',name='我的手机',exact=False).first.click()
+    composer=page.get_by_role('textbox',name='输入消息');composer.fill('保留输入中的草稿');composer.focus()
+    incoming=page.evaluate("window.__qaPairIncoming('我的电脑')")
+    page.get_by_text('收到设备配对请求',exact=True).wait_for()
+    assert verify.count()==0
+    page.locator('.pair-notice').get_by_role('button',name='查看').click()
+    verify.wait_for()
+    verify.get_by_text('我的电脑 · 9999',exact=True).wait_for()
+    page.get_by_role('button',name='数字一致，确认').click()
+    verify.get_by_text('你已确认数字一致，等待另一台设备确认。').wait_for()
+    page.get_by_role('button',name='暂时关闭').click()
+    verify.wait_for(state='hidden')
+    assert composer.input_value()=='保留输入中的草稿'
+    assert page.evaluate("window.__qaCalls.filter(x=>x[0]==='decide_pairing'&&x[1].accept===true).length===1")
+    assert page.evaluate("id=>!window.__qaCalls.some(x=>x[0]==='decide_pairing'&&x[1].sessionId===id&&x[1].accept===false)",incoming)
+    assert not errors,errors
+    print(f'pairing edges {width}x{height} passed',len(page.evaluate('window.__qaCalls')),'IPC fixture calls')
 try:
  time.sleep(.8)
  with sync_playwright() as pw:
@@ -222,6 +319,10 @@ try:
     for width,height,mobile in ((1152,780,False),(390,844,True)):
         ctx=browser.new_context(record_video_dir=str(OUT/'videos'),record_video_size={'width':width,'height':height},viewport={'width':width,'height':height},is_mobile=mobile,has_touch=mobile,user_agent='Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36' if mobile else 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36')
         test_layout(ctx.new_page(),width,height,mobile)
+        ctx.close()
+    for width,height,mobile in ((380,500,False),(360,640,True)):
+        ctx=browser.new_context(viewport={'width':width,'height':height},is_mobile=mobile,has_touch=mobile,user_agent='Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36' if mobile else 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36')
+        test_pair_edges(ctx.new_page(),width,height,mobile)
         ctx.close()
     page=browser.new_page(viewport={'width':360,'height':640},has_touch=True,reduced_motion='reduce')
     page.goto(BASE)

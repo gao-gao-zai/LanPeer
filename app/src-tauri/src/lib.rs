@@ -93,6 +93,23 @@ fn revoke_peer(node: State<'_, Node>, id: String) -> ApiResult<()> {
     node.revoke_peer(&id).map_err(err)
 }
 #[tauri::command]
+async fn start_pairing(
+    node: State<'_, Node>,
+    expected_id: String,
+    address: String,
+    port: u16,
+) -> ApiResult<lanpeer_core::PairSession> {
+    node.start_pairing(&expected_id, &address, port).map_err(err)
+}
+#[tauri::command]
+fn pairing_sessions(node: State<'_, Node>) -> Vec<lanpeer_core::PairSession> {
+    node.pairing_sessions()
+}
+#[tauri::command]
+fn decide_pairing(node: State<'_, Node>, session_id: String, accept: bool) -> ApiResult<()> {
+    node.decide_pairing(&session_id, accept).map_err(err)
+}
+#[tauri::command]
 fn pairing_code(node: State<'_, Node>) -> ApiResult<String> {
     node.pair_code().map_err(err)
 }
@@ -369,6 +386,9 @@ pub fn run() {
             discoveries,
             local_addresses,
             revoke_peer,
+            start_pairing,
+            pairing_sessions,
+            decide_pairing,
             pairing_code,
             pairing_preview,
             confirm_pair,
