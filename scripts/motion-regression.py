@@ -61,13 +61,13 @@ def run(browser,url,label,mobile,current,cpu=1,reduced=False,legacy=False,low=Fa
         select('我的手机');p.wait_for_timeout(300)
     else:
         if current:
-            p.evaluate("""()=>{window.__outline=p=document.querySelector('.conversation-ink-frame');window.__outlineSamples=[];window.__observeOutline=true;const tick=()=>{if(!window.__observeOutline)return;const el=document.querySelector('.conversation-ink-frame');if(el)window.__outlineSamples.push({y:new DOMMatrixReadOnly(getComputedStyle(el).transform).m42,same:el===window.__outline});requestAnimationFrame(tick)};requestAnimationFrame(tick)}""".replace("p=document","document"))
+            p.evaluate("""()=>{window.__outline=p=document.querySelector('.unwind-stroke');window.__outlineSamples=[];window.__observeOutline=true;const tick=()=>{if(!window.__observeOutline)return;const el=document.querySelector('.unwind-stroke');if(el)window.__outlineSamples.push({y:el.getBBox().y,length:el.getTotalLength(),same:el===window.__outline});requestAnimationFrame(tick)};requestAnimationFrame(tick)}""".replace("p=document","document"))
         results['change-chat']=sample(p,lambda:select('家庭设备'))
         if current:
             a=p.evaluate('window.__observeOutline=false;window.__outlineSamples')
             assert a and all(x['same'] for x in a),'selected frame remounted'
             ys=[x['y'] for x in a]
-            assert max(ys)<=ys[-1]+2 and min(ys)>=ys[0]-2,'outline overshot target'
+            lengths=[x['length'] for x in a];assert min(lengths)>0 and max(lengths)/min(lengths)<1.35,'selected path length discontinuity'
             results['outline_samples']=len(ys)
         # Stress 3 rapid selections. Only final chat must mount; identity and list stable.
         p.evaluate("""()=>{const buttons=[...document.querySelectorAll('.conversation-item')];buttons[0].click();setTimeout(()=>buttons[1].click(),44);setTimeout(()=>buttons[2].click(),88)}""")
@@ -84,9 +84,9 @@ def run(browser,url,label,mobile,current,cpu=1,reduced=False,legacy=False,low=Fa
     if mobile:p.get_by_role('button',name='返回会话').click();p.wait_for_timeout(400)
     nav=p.get_by_role('navigation',name='主导航')
     if current:
-        p.evaluate("window.__navStable=[...document.querySelectorAll('.ink-nav')].find(n=>n.getBoundingClientRect().width>0).querySelector('.nav-ink-track')")
+        p.evaluate("window.__navStable=[...document.querySelectorAll('.ink-nav')].find(n=>n.getBoundingClientRect().width>0).querySelector('.material-nav-stroke')")
     results['nav']=sample(p,lambda:nav.get_by_role('button',name='设备',exact=True).click())
-    if current:assert p.evaluate("[...document.querySelectorAll('.ink-nav')].find(n=>n.getBoundingClientRect().width>0).querySelector('.nav-ink-track')===window.__navStable"),'nav underline remounted'
+    if current:assert p.evaluate("[...document.querySelectorAll('.ink-nav')].find(n=>n.getBoundingClientRect().width>0).querySelector('.material-nav-stroke')===window.__navStable && !!window.__navStable"),'nav underline remounted'
     # Fast repeated section selection must end at settings, without duplicate app surface.
     p.evaluate("""()=>{const nav=[...document.querySelectorAll('nav')].find(n=>n.getBoundingClientRect().width>0);const b=[...nav.querySelectorAll('button')];b[2].click();setTimeout(()=>b[0].click(),50);setTimeout(()=>b[3].click(),100)}""")
     p.wait_for_timeout(500)
@@ -113,11 +113,11 @@ try:
             for mobile in (False,True):
                 label='baseline-mobile' if mobile else 'baseline-desktop';results[label]=run(browser,baseline,label,mobile,False)
         for mobile in (False,True):
-            label='031-mobile' if mobile else '031-desktop';results[label]=run(browser,current,label,mobile,True)
-        results['031-mobile-cpu4']=run(browser,current,'031-mobile-cpu4',True,True,cpu=4)
-        results['031-mobile-reduced']=run(browser,current,'031-mobile-reduced',True,True,reduced=True)
-        results['031-mobile-legacy']=run(browser,current,'031-mobile-legacy',True,True,legacy=True)
-        results['031-mobile-low-hardware']=run(browser,current,'031-mobile-low-hardware',True,True,low=True)
+            label='034-mobile' if mobile else '034-desktop';results[label]=run(browser,current,label,mobile,True)
+        results['034-mobile-cpu4']=run(browser,current,'034-mobile-cpu4',True,True,cpu=4)
+        results['034-mobile-reduced']=run(browser,current,'034-mobile-reduced',True,True,reduced=True)
+        results['034-mobile-legacy']=run(browser,current,'034-mobile-legacy',True,True,legacy=True)
+        results['034-mobile-low-hardware']=run(browser,current,'034-mobile-low-hardware',True,True,low=True)
         browser.close()
     (OUT/'motion-metrics.json').write_text(json.dumps(results,indent=2))
 finally:

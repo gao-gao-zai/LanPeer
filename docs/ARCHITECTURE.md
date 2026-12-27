@@ -28,7 +28,7 @@ identity cards with protocol domain separation (including names, certificates
 and ports). Role-separated HMAC-SHA256 commitments to fresh 256-bit random
 nonces precede reveal. The SAS is derived with a distinct HMAC purpose;
 neither transmitted as a number nor retained as a long-term credential.
-Both votes must be positive before either node saves a trusted certificate;
+An explicit negative vote is acknowledged over the pairing-only TLS stream, with bounded graceful close, so a concurrent positive vote does not mask a rejection as a transport disconnect. A lost connection without an authenticated negative vote remains a failure, never an acceptance. Both votes must be positive before either node saves a trusted certificate;
 a final saved acknowledgement confirms that both saved. If a disconnect
 occurs after both votes, one side may have saved while the other did not;
 check both device lists and repeat the verified pairing if necessary.

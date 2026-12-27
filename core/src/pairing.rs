@@ -287,29 +287,80 @@ pub(crate) async fn prepare_server(mut io: TcpStream, identity: &Identity, card:
     let code = compare_code(&mut tls, key, false).await?;
     Ok((tls.into(), remote, code))
 }
+const VOTE_NO: u8 = 0;
+const VOTE_YES: u8 = 1;
+const REJECT_ACK: u8 = 3;
+const REJECT_GRACE: Duration = Duration::from_secs(2);
+async fn read_vote<T: AsyncRead + Unpin>(io: &mut T) -> Result<u8> {
+    let byte = io.read_u8().await.context("对方已断开连接")?;
+    ensure!(matches!(byte, VOTE_NO | VOTE_YES), "对方配对响应无效");
+    Ok(byte)
+}
+async fn send_vote<T: AsyncWrite + Unpin>(io: &mut T, vote: u8) -> Result<()> {
+    io.write_u8(vote).await?;
+    io.flush().await?;
+    Ok(())
+}
+async fn acknowledge_rejection<T: AsyncWrite + Unpin>(io: &mut T) {
+    // Once we have authenticated the negative vote, its meaning is definitive.
+    // Flush the acknowledgement and send TLS close_notify before dropping TCP.
+    // Failure to acknowledge cannot change a rejection into an acceptance.
+    let _ = tokio::time::timeout(REJECT_GRACE, async {
+        send_vote(io, REJECT_ACK).await?;
+        io.shutdown().await?;
+        Ok::<(),anyhow::Error>(())
+    }).await;
+}
+async fn reject_and_close<T: AsyncRead + AsyncWrite + Unpin>(io: &mut T, remote_accepted: bool) {
+    // On Windows a dropped socket with unread peer data may reset TCP and discard
+    // our negative vote. Hold the TLS channel until the peer acknowledges it,
+    // consuming a concurrently sent positive/negative vote first if necessary.
+    // The wait is strictly bounded and cannot commit trust.
+    let _ = tokio::time::timeout(REJECT_GRACE, async {
+        send_vote(io, VOTE_NO).await?;
+        let mut saw_vote = remote_accepted;
+        // At most one peer vote and one acknowledgement can appear here.
+        for _ in 0..2 {
+            match io.read_u8().await? {
+                REJECT_ACK => return Ok::<(),anyhow::Error>(()),
+                VOTE_NO if !saw_vote => {
+                    saw_vote = true;
+                    send_vote(io, REJECT_ACK).await?;
+                }
+                VOTE_YES if !saw_vote => saw_vote = true,
+                _ => return Err(anyhow!("对方配对响应无效")),
+            }
+        }
+        Ok(())
+    }).await;
+    let _ = tokio::time::timeout(REJECT_GRACE, io.shutdown()).await;
+}
 pub(crate) async fn exchange_votes<T: AsyncRead + AsyncWrite + Unpin>(io: &mut T, mut decisions: watch::Receiver<Option<bool>>) -> Result<bool> {
-    let (mut read, mut write) = tokio::io::split(io);
-    let remote_vote = async { let byte = read.read_u8().await.context("对方已断开连接")?; ensure!(byte <= 1, "对方配对响应无效"); Ok::<bool, anyhow::Error>(byte == 1) };
-    tokio::pin!(remote_vote);
     let mut accepted = false;
     let local = loop {
         let decision = *decisions.borrow_and_update();
         if let Some(vote) = decision { break vote; }
+        // A one-byte read either completes with its entire result or is still
+        // pending, so selecting the local decision cannot discard a partial vote.
         tokio::select! {
-            vote = &mut remote_vote, if !accepted => { if !vote? { return Ok(false); } accepted = true; }
+            vote = read_vote(io), if !accepted => {
+                if vote? == VOTE_NO { acknowledge_rejection(io).await; return Ok(false); }
+                accepted = true;
+            }
             changed = decisions.changed() => { changed.context("配对会话已关闭")?; }
         }
     };
-    write.write_u8(u8::from(local)).await?;
-    write.flush().await?;
-    if !local { return Ok(false); }
-    if accepted { Ok(true) } else {
-        // A subsequent negative value can only be an explicit trust revocation,
-        // not an ordinary undo of a positive comparison vote.
-        tokio::select! {
-            vote = &mut remote_vote => vote,
-            _ = decisions.changed() => Ok(false),
+    if !local { reject_and_close(io, accepted).await; return Ok(false); }
+    send_vote(io, VOTE_YES).await?;
+    if accepted { return Ok(true); }
+    // A subsequent negative value can only be an explicit trust revocation,
+    // not an ordinary undo of a positive comparison vote. It aborts locally;
+    // persist_if_waiting also serializes that revocation with durable trust.
+    tokio::select! {
+        vote = read_vote(io) => {
+            if vote? == VOTE_NO { acknowledge_rejection(io).await; Ok(false) } else { Ok(true) }
         }
+        _ = decisions.changed() => { let _=tokio::time::timeout(REJECT_GRACE,io.shutdown()).await; Ok(false) },
     }
 }
 pub(crate) async fn exchange_saved<T: AsyncRead + AsyncWrite + Unpin>(io: &mut T) -> Result<()> {
@@ -389,6 +440,18 @@ mod tests {
         let (_tx, rx) = watch::channel(None);
         b.write_u8(0).await.unwrap();
         assert!(!exchange_votes(&mut a,rx).await.unwrap());
+    }
+    #[tokio::test]
+    async fn graceful_rejection_handles_concurrent_positive_and_negative_votes() {
+        for (a_vote,b_vote) in [(true,false),(false,true),(false,false)] {
+            for _ in 0..32 {
+                let (mut a,mut b)=tokio::io::duplex(64);
+                let (_a_tx,a_rx)=watch::channel(Some(a_vote));
+                let (_b_tx,b_rx)=watch::channel(Some(b_vote));
+                let (a_result,b_result)=tokio::join!(exchange_votes(&mut a,a_rx),exchange_votes(&mut b,b_rx));
+                assert!(!a_result.unwrap());assert!(!b_result.unwrap());
+            }
+        }
     }
     #[test]
     fn book_blocks_duplicate_provisional_approval_and_replay() {
