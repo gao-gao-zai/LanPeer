@@ -517,3 +517,15 @@ input[type=checkbox]{accent-color:var(--accent);cursor:pointer}.check-label{disp
    outline stays visible even during a rapid keyboard/mouse burst. */
 .chat-list[data-ink-motion="open"] .conversation-item:hover{background:transparent!important}
 .chat-list[data-ink-motion="open"] .conversation-item.selected .conversation-text strong{color:var(--accent-text)}
+
+/* Attachment staging: visible intent before any clipboard/file drop sends. */
+.pending-attachments{padding:10px 12px 12px;background:var(--paper);border:1px solid var(--line);border-radius:15px;margin:0 0 8px;max-height:38vh;display:flex;flex-direction:column;gap:7px;overflow:auto}
+.pending-head,.pending-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.pending-head strong,.pending-item strong{font-size:13px;color:var(--text);font-weight:650}
+.pending-head small,.pending-item small{display:block;color:var(--muted);font-size:11px;margin-top:3px}
+.pending-list{display:flex;gap:7px;flex-direction:column;max-height:min(160px,22vh);overflow:auto}
+.pending-item{display:flex;align-items:center;gap:9px;padding:6px;border-radius:9px;background:var(--surface)}
+.pending-item>div{min-width:0;flex:1}.pending-item strong{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pending-preview{width:42px;height:42px;border-radius:6px;object-fit:contain;background:var(--panel)}
+.pending-item .icon-button{flex:none;width:32px;height:32px}.pending-actions{justify-content:flex-end}.pending-actions .check-label{margin-right:auto}
+.native-file-drag{cursor:grab;user-select:none}.native-file-drag:active{cursor:grabbing}

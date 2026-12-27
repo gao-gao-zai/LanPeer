@@ -3,6 +3,19 @@ use std::path::PathBuf;
 use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
 type ApiResult<T> = Result<T, String>;
+#[cfg(target_os = "windows")]
+mod windows_files;
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum ClipboardContent {
+    None,
+    Text { text: String },
+    Files { paths: Vec<String> },
+    Image { name: String, bytes: Vec<u8> },
+}
+
+#[cfg(target_os = "windows")]
+mod windows_chrome;
 #[cfg(target_os = "android")]
 mod documents {
     use super::*;
@@ -219,6 +232,74 @@ async fn save_attachment(
     }
     node.save_as(&id, PathBuf::from(path)).await.map_err(err)
 }
+// These commands require explicit local user interaction. Outbound file operations
+// accept a message ID, resolve it against the database, and never accept an
+// arbitrary source pathname from the renderer.
+#[tauri::command]
+async fn read_windows_clipboard() -> ApiResult<ClipboardContent> {
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(windows_files::read).await.map_err(err)?
+    }
+    #[cfg(not(target_os = "windows"))]
+    Ok(ClipboardContent::None)
+}
+#[cfg(target_os = "windows")]
+async fn on_windows_ui<T: Send + 'static>(
+    app: tauri::AppHandle,
+    run: impl FnOnce() -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || { let _ = tx.send(run()); }).map_err(err)?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv().map_err(err)).await.map_err(err)??
+}
+#[tauri::command]
+async fn copy_attachment_file(
+    app: tauri::AppHandle,
+    node: State<'_, Node>,
+    id: String,
+) -> ApiResult<()> {
+    let path = node.local_file(&id).map_err(err)?;
+    #[cfg(target_os = "windows")]
+    {
+        let ui = app.clone();
+        return on_windows_ui(app, move || {
+            let window = ui.get_webview_window("main").ok_or("无法取得主窗口")?;
+            let hwnd = window.hwnd().map_err(err)?.0 as *mut std::ffi::c_void;
+            windows_files::copy_file(hwnd, &path)
+        }).await;
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = (app, path); Err("复制本地文件仅支持 Windows。".into()) }
+}
+#[tauri::command]
+async fn reveal_attachment(
+    app: tauri::AppHandle,
+    node: State<'_, Node>,
+    id: String,
+) -> ApiResult<()> {
+    let path = node.local_file(&id).map_err(err)?;
+    #[cfg(target_os = "windows")]
+    {
+        return on_windows_ui(app, move || windows_files::reveal(&path)).await;
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = (app, path); Err("此系统暂不支持定位附件。".into()) }
+}
+#[tauri::command]
+async fn drag_attachment(
+    app: tauri::AppHandle,
+    node: State<'_, Node>,
+    id: String,
+) -> ApiResult<String> {
+    let path = node.local_file(&id).map_err(err)?;
+    #[cfg(target_os = "windows")]
+    {
+        return on_windows_ui(app, move || windows_files::drag_file(&path)).await;
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = (app, path); Err("此系统暂不支持拖出附件。".into()) }
+}
 #[tauri::command]
 fn delete_message(node: State<'_, Node>, id: String, delete_owned_file: bool) -> ApiResult<()> {
     node.delete_message(&id, delete_owned_file).map_err(err)
@@ -242,6 +323,8 @@ pub fn run() {
             let root = app.path().app_data_dir()?.join("lanpeer");
             let node = tauri::async_runtime::block_on(Node::start(root, Config::default()))?;
             app.manage(node);
+            #[cfg(target_os = "windows")]
+            windows_chrome::configure(app);
             // No hidden daemon or startup registration. Explicit tray actions on desktop.
             #[cfg(desktop)]
             {
@@ -296,6 +379,10 @@ pub fn run() {
             send_text,
             send_file,
             send_pasted,
+            read_windows_clipboard,
+            copy_attachment_file,
+            reveal_attachment,
+            drag_attachment,
             transfer_control,
             decide_offer,
             open_attachment,

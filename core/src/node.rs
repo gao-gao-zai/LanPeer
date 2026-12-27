@@ -620,8 +620,17 @@ impl Node {
         let hash = tokio::task::spawn_blocking(move || -> Result<String> {
             fs::create_dir(&dir)?;
             let result = (|| -> Result<String> {
-                fs::write(&output, &bytes)?;
-                fs::File::open(&output)?.sync_all()?;
+                // Windows FlushFileBuffers requires GENERIC_WRITE. Reopening the
+                // file with File::open (read-only) caused clipboard OS error 5.
+                // Flush the same writable handle before publishing the message.
+                use std::io::Write;
+                let mut target = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&output)
+                    .context("create clipboard attachment")?;
+                target.write_all(&bytes).context("write clipboard attachment")?;
+                target.sync_all().context("flush clipboard attachment")?;
                 Ok(blake3::hash(&bytes).to_hex().to_string())
             })();
             if result.is_err() {

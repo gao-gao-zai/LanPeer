@@ -173,3 +173,11 @@ simply shortening springs. The 0.3.1 implementation uses:
 ### 0.3.2 approved I motion
 
 Desktop conversation outline and independent 66px navigation stroke follow a bounded continuous route; fast retargets coalesce. Settings offers Auto or no animation, persisted locally. Committed message flights are interruptible on navigation, scroll, resize, pointer interaction and motion changes, and never indicate delivery. Transfer traces use actual progress, freeze on pause. Production snapshot polling remains one second.
+
+### 0.3.3 Windows file actions and native titlebar
+
+- File picks, clipboard files/images and drops into the active conversation are staged for review. Confirmation is separate; native plain-text paste keeps the draft caret. Failed sends retain unsent files; at most 32 files and 16 MiB clipboard bytes. Native Windows clipboard supports CF_HDROP Unicode paths, PNG/DIB and Unicode text, not virtual file placeholders.
+- Clipboard write durability uses the original writable file handle; Windows FlushFileBuffers requires GENERIC_WRITE (https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers). No elevation or blanket filesystem access is added.
+- Windows local file cards expose actual system CF_HDROP/OLE copy-only drag-out, copy file to clipboard and reveal in Explorer; commands resolve message IDs to existing local file paths. Missing local files cannot be exported. Native targets decide whether to accept the copy; the app never removes history/source files.
+- Windows title bar routes guarded left-button mouse gestures to native startDragging, excluding navigation/actions. Windows 11 DWM manages genuine top-level corners and native shadow; no competing CSS window border. Windows 10, maximized/snapped windows, VM/remote display may remain square. No custom accessibility-breaking clipping.
+- Real Explorer/other-app drop targets, actual WebView2 clipboard and DWM behavior require interactive Windows acceptance; CI exercises Rust-native primitives and core transfer while browser tests exercise renderer IPC, not a physical desktop.

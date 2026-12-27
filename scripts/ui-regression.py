@@ -18,8 +18,8 @@ FIXTURE=r"""(() => {
  const msg=(i,sender,text,filename='',size=0,folder=false,offset=0)=>({rowId:i,conversation:phone,message:{id:'msg'+i,sender,groupId:'',sentAt:now-1000000+offset,text,filename,fileSize:size,fileHash:'',folderArchive:folder},localFile:filename?'/test/'+filename:null,owned:false,outgoing:sender===mine,delivered:sender===mine&&i!==7&&i!==6?1:0,recipients:1});
  let rows=[msg(1,phone,'在电脑上收到消息了吗？','','',false,0),msg(2,mine,'收到了！现在连接很稳定。','','',false,80000),msg(3,mine,'文件直接发原图就好。','','',false,100000),msg(4,phone,'会议记录.pdf','会议记录.pdf',1843200,false,230000),msg(5,phone,'发你看看，原文件在这里。','','',false,240000),msg(6,mine,'','原图资料.zip',452*1024*1024,false,470000),msg(7,mine,'等会儿再把素材同步过去。','','',false,500000)];
  const snap={id:mine,port:45455,settings:{name:'我的电脑',autoReceive:true,maxReceiveBytes:8589934592},peers,groups:[{id:group,title:'家庭设备',owner:mine,members:[mine,phone,pad]}],conversations,offers:[{id:'offer',sender:phone,name:'原图合集.zip',size:32000000,received:0,status:'pending'}],outbox:[{messageId:'tx',peerId:laptop,status:'sending',sent:2400000,error:'',name:'项目资料.zip',total:12000000},{messageId:'msg6',peerId:phone,status:'sending',sent:Math.round(452*1024*1024*.67),error:'',name:'原图资料.zip',total:452*1024*1024}]};
- window.__qaCalls=[];window.isTauri=true;window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
- window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'},currentWebview:{label:'main',windowLabel:'main'}},transformCallback:()=>42,unregisterCallback:()=>{},invoke:async(cmd,args={})=>{window.__qaCalls.push([cmd,args]);switch(cmd){
+ window.__qaCalls=[];window.__qaClipboard={kind:"none"};window.__qaClipboardFailure=false;window.__qaFailPath=null;window.__qaEvents={};window.__qaCallbacks={};let nextCallback=100;window.__qaEmit=(event,payload)=>{for(const info of Object.values(window.__qaEvents))if(info.event===event)window.__qaCallbacks[info.handler]?.({event,payload,id:info.handler})};window.isTauri=true;window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
+ window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'},currentWebview:{label:'main',windowLabel:'main'}},transformCallback:cb=>{const id=nextCallback++;window.__qaCallbacks[id]=cb;return id},unregisterCallback:id=>{delete window.__qaCallbacks[id]},invoke:async(cmd,args={})=>{window.__qaCalls.push([cmd,args]);switch(cmd){
  case 'snapshot':return snap;
  case 'discoveries':return [[{id:phone,name:'我的手机',address:'192.168.1.24',port:45455},{id:'f'.repeat(64),name:'新设备',address:'192.168.1.50',port:45455}],null];
  case 'history':return (args.conversation===phone?rows:args.conversation===group?rows.slice(0,3):[]).filter(x=>!args.query||x.message.text.includes(args.query)||x.message.filename.includes(args.query));
@@ -32,10 +32,14 @@ FIXTURE=r"""(() => {
  case 'create_group':return group;
  case 'save_settings':snap.settings=args.settings;return null;
  case 'plugin:dialog|open':return '/test/selected.pdf';
- case 'send_file':return 'file-sent';
+ case 'send_file':if(args.path===window.__qaFailPath)throw Error('fixture send failure');return 'file-sent';
+ case 'send_pasted':return 'pasted';
+ case 'read_windows_clipboard':if(window.__qaClipboardFailure)throw Error('fixture clipboard busy');return window.__qaClipboard;
+ case 'drag_attachment':return 'copied';
+ case 'copy_attachment_file':case 'reveal_attachment':return null;
  case 'transfer_control':return null;
- case 'plugin:event|listen':return 1;
- case 'plugin:event|unlisten':return null;
+ case 'plugin:event|listen':window.__qaEvents[args.handler]=args;return args.handler;
+ case 'plugin:event|unlisten':delete window.__qaEvents[args.eventId];return null;
  default:return null;}}};
 })();"""
 def test_layout(page, width, height, mobile):
@@ -75,7 +79,53 @@ def test_layout(page, width, height, mobile):
     file_button=page.get_by_role('button',name='文件 / 图片')
     if mobile: file_button.tap()
     else: file_button.click()
+    page.get_by_role('region',name='待发送附件').wait_for()
+    assert not page.evaluate("window.__qaCalls.some(x=>x[0]==='send_file'&&x[1].path==='/test/selected.pdf')")
+    page.get_by_role('button',name='确认发送附件').click()
     page.wait_for_function("window.__qaCalls.some(x=>x[0]==='send_file'&&x[1].path==='/test/selected.pdf')")
+    page.get_by_role('region',name='待发送附件').wait_for(state='hidden')
+    if not mobile:
+        box=page.get_by_role('textbox',name='输入消息')
+        box.fill('保留草稿');box.focus()
+        page.evaluate("paths=>window.__qaClipboard={kind:'files',paths}", [r'C:\Pictures\照片.png',r'D:\资料\report.pdf'])
+        box.press('Control+v')
+        pending=page.get_by_role('region', name='待发送附件');pending.wait_for()
+        pending.get_by_text('照片.png',exact=True).wait_for()
+        pending.get_by_text('report.pdf',exact=True).wait_for()
+        assert box.input_value()=='保留草稿'
+        assert not page.evaluate("window.__qaCalls.some(x=>x[0]==='send_file'&&x[1].path.includes('照片.png'))")
+        page.get_by_role('button',name='移除附件 report.pdf').click()
+        page.get_by_role('button',name='全部移除').click()
+        pending.wait_for(state='hidden')
+        page.evaluate("window.__qaClipboard={kind:'text',text:'纯文本'}")
+        box.fill('');box.press('Control+v');assert box.input_value()=='纯文本' or page.wait_for_function("document.querySelector('textarea').value==='纯文本'")
+        box.fill('')
+        page.evaluate("window.__qaClipboard={kind:'image',name:'clipboard.png',bytes:Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aP1sAAAAASUVORK5CYII='),c=>c.charCodeAt(0))}")
+        box.press('Control+v');pending.wait_for()
+        pending.get_by_role('img',name='图片预览').wait_for()
+        assert not page.evaluate("window.__qaCalls.some(x=>x[0]==='send_pasted')")
+        page.get_by_role('button',name='确认发送附件').click()
+        page.wait_for_function("window.__qaCalls.some(x=>x[0]==='send_pasted'&&x[1].name==='clipboard.png')")
+        pending.wait_for(state='hidden')
+        # Tauri's physical coordinates are interpreted only inside the active chat.
+        page.wait_for_function("Object.values(window.__qaEvents).some(x=>x.event==='tauri://drag-drop')")
+        page.evaluate("window.__qaEmit('tauri://drag-drop',{paths:['C:/sidebar.txt'],position:{x:40,y:100}})")
+        assert pending.count()==0
+        page.evaluate("window.__qaEmit('tauri://drag-drop',{paths:['C:/drop.txt'],position:{x:700,y:420}})")
+        pending.get_by_text('drop.txt',exact=True).wait_for()
+        assert not page.evaluate("window.__qaCalls.some(x=>x[0]==='send_file'&&x[1].path==='C:/drop.txt')")
+        page.evaluate("window.__qaFailPath='C:/drop.txt'")
+        page.get_by_role('button',name='确认发送附件').click()
+        page.get_by_text('fixture send failure',exact=False).wait_for()
+        pending.get_by_text('drop.txt',exact=True).wait_for()
+        page.evaluate("window.__qaFailPath=null")
+        page.get_by_role('button',name='确认发送附件').click()
+        pending.wait_for(state='hidden')
+        # Native outgoing file drag receives an existing message ID, never path.
+        filecard=page.locator('.file-card').filter(has_text='原图资料.zip')
+        filecard.scroll_into_view_if_needed();b=filecard.bounding_box()
+        page.mouse.move(b['x']+10,b['y']+10);page.mouse.down();page.mouse.move(b['x']+25,b['y']+15,steps=3);page.mouse.up()
+        page.wait_for_function("window.__qaCalls.some(x=>x[0]==='drag_attachment'&&x[1].id==='msg6'&&!x[1].path)")
     # Rapid tray toggles must settle to exactly one composer, no stale chat.
     toggle=page.locator('.attach-toggle')
     toggle.click();toggle.click();toggle.click();toggle.click()
@@ -170,7 +220,7 @@ try:
     if os.getenv('CHROMIUM_PATH'):launch['executable_path']=os.environ['CHROMIUM_PATH']
     browser=pw.chromium.launch(**launch)
     for width,height,mobile in ((1152,780,False),(390,844,True)):
-        ctx=browser.new_context(record_video_dir=str(OUT/'videos'),record_video_size={'width':width,'height':height},viewport={'width':width,'height':height},is_mobile=mobile,has_touch=mobile,user_agent='Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36' if mobile else None)
+        ctx=browser.new_context(record_video_dir=str(OUT/'videos'),record_video_size={'width':width,'height':height},viewport={'width':width,'height':height},is_mobile=mobile,has_touch=mobile,user_agent='Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36' if mobile else 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36')
         test_layout(ctx.new_page(),width,height,mobile)
         ctx.close()
     page=browser.new_page(viewport={'width':360,'height':640},has_touch=True,reduced_motion='reduce')

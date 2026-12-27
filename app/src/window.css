@@ -1,0 +1,35 @@
+/* The native Windows compositor owns the top-level rounded contour.
+   A CSS radius inside an opaque rectangular WebView cannot cut the HWND. */
+:root .desktop-platform.app-shell {
+  border-radius:0;
+  border:0;
+  box-shadow:none;
+}
+.desktop-platform .titlebar {
+  -webkit-user-select:none;
+  user-select:none;
+}
+.desktop-platform .titlebar .brand,
+.desktop-platform .titlebar .title-drag {
+  cursor:default;
+  -webkit-user-drag:none;
+}
+:root .desktop-platform .titlebar .title-drag {
+  min-width:12px;
+}
+.desktop-platform .titlebar .window-controls {
+  flex:none;
+}
+:root[data-window-maximized="true"] .desktop-platform.app-shell {
+  border-radius:0;
+  border:0;
+}
+:root[data-window-maximized="true"] .desktop-platform .titlebar {
+  padding-top:0;
+}
+/* Keep real compact native caption buttons available; do not rely on
+   rounded CSS/transparent WebView corners when maximized or snapped. */
+@media(max-width:699px){
+ :root .desktop-platform.app-shell {border-radius:0;border:0}
+ :root .desktop-platform .titlebar .title-drag {min-width:8px}
+}

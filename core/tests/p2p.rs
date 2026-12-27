@@ -361,3 +361,21 @@ async fn stream_import_and_export_adapters_preserve_bytes() {
     a.stop();
     b.stop();
 }
+
+
+#[cfg(windows)]
+#[test]
+fn windows_clipboard_flush_regression() {
+    use std::io::Write;
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("clipboard-image.png");
+    let mut writable = fs::OpenOptions::new().create_new(true).write(true).open(&path).unwrap();
+    writable.write_all(b"pasted bytes").unwrap();
+    writable.sync_all().unwrap();
+    drop(writable);
+    // Reproduce the former read-only reopen on the Windows runner.
+    let read_only = fs::File::open(&path).unwrap();
+    let error = read_only.sync_all().expect_err("FlushFileBuffers requires GENERIC_WRITE");
+    assert_eq!(error.raw_os_error(), Some(5));
+    assert_eq!(fs::read(&path).unwrap(), b"pasted bytes");
+}
