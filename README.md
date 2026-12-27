@@ -2,7 +2,22 @@
 
 **局域网 · 自由连接** — 面向 Windows 与 Android 的去中心化设备即时通信和文件传输工具，纯局域网，不要求中心服务器。
 
-当前为 **0.1.1 开发预览源码**，不是正式发布版。开发分支包含真实 Rust/Tokio P2P、互相校验设备指纹的 TLS 1.3、SQLite 历史和离线队列、签名群组名单、分块文件传输、BLAKE3 校验、Tauri + React 响应式 UI。
+> 当前为 **0.3.x 开发预览**，尚未完成 Windows / Android 物理设备的全面验收，不应视为成熟的安全通讯产品。
+
+## 下载与版本
+
+[GitHub Releases · v0.3.3 预览版](https://github.com/gao-gao-zai/LanPeer/releases/tag/v0.3.3)（仓库目前为私有，下载需有访问权限）。
+
+| 平台 | 下载 | 对应源码及签名 |
+| --- | --- | --- |
+| Windows x64 | [0.3.3 简体中文安装包](https://github.com/gao-gao-zai/LanPeer/releases/download/v0.3.3/LanPeer-0.3.3-x64-Setup-zh-CN-Signed.exe) | [v0.3.3 / 199bcfe](https://github.com/gao-gao-zai/LanPeer/commit/199bcfee0c4ff2ef0fdfb3e0876925fca4c6fb8e)，Windows 自签名证书；并非 Windows 默认信任的商业证书 |
+| Android ARM64 | [0.3.2 正式签名 APK](https://github.com/gao-gao-zai/LanPeer/releases/download/v0.3.3/LanPeer-0.3.2-arm64-release.apk) | [0.3.2 / 22b1c04](https://github.com/gao-gao-zai/LanPeer/commit/22b1c044166c6c8b5d96c13a913417cdbdd6001c)，versionCode 3002，固定 Android 签名 |
+
+Android 安装包并非由 0.3.3 标签直接构建。旧临时调试签名 Android 版本无法直接覆盖安装，请先妥善备份重要数据。两个发行资产均已从 GitHub 下载并完成 SHA-256 一致性校验。签名私钥和密码不随仓库或发行包分发。
+
+## 项目概况
+
+开发源码包含真实 Rust/Tokio P2P、互相校验设备指纹的 TLS 1.3、SQLite 历史和离线队列、签名群组名单、分块文件传输、BLAKE3 校验、Tauri + React 响应式 UI。
 
 - [已确认需求、实现状态与验收](docs/REQUIREMENTS.md)
 - [协议、数据、安全与限制](docs/ARCHITECTURE.md)
@@ -12,4 +27,4 @@
 
 开发预览已接入 Android 普通文档流式读取/另存为（仍待实机验证）；还需要 Android 目录提供器、系统分享、后台接收、系统通知、恢复工具、动态群成员、实机窗口/网络/性能与安全验收。不要把预览当作成熟的安全通讯产品。
 
-UI redesign notes: [0.2 design and verification](docs/UI-DESIGN.md).
+历史 UI 设计说明：[0.2 设计与验证](docs/UI-DESIGN.md)。0.3.x 包含后续线描动效及 Windows 附件和窗口交互改进，实际更新见上方发行说明。
