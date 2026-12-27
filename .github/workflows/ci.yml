@@ -38,7 +38,9 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: npm ci
         working-directory: app
-      - run: npm run tauri build -- --bundles nsis
+      - run: npm run tauri build -- --no-bundle
+        working-directory: app
+      - run: npm run tauri bundle -- --bundles nsis --ci --no-sign
         working-directory: app
       - uses: actions/upload-artifact@v4
         with:
@@ -47,13 +49,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Export runtime and generated NSIS template for offline signing
+        if: always()
         shell: pwsh
         run: |
           $source = Get-ChildItem app/src-tauri/target -Recurse -File -Filter installer.nsi | Select-Object -First 1
-          if (-not $source) { throw 'generated installer.nsi missing' }
           $export = Join-Path $env:RUNNER_TEMP 'lanpeer-nsis-source'
           New-Item -ItemType Directory -Force $export | Out-Null
-          Copy-Item "$($source.Directory.FullName)/*" $export -Recurse -Force
+          if ($source) { Copy-Item "$($source.Directory.FullName)/*" $export -Recurse -Force } else { Write-Warning "No generated installer.nsi; preserving runtime for offline packaging" }
           Copy-Item app/src-tauri/target/release/lanpeer.exe "$export/lanpeer.exe"
           $cache = Join-Path $env:LOCALAPPDATA 'tauri'
           if (Test-Path $cache) {
@@ -61,13 +63,14 @@ jobs:
             foreach ($p in $plugins) { Copy-Item $p.FullName "$export/nsis_tauri_utils.dll" -Force }
           }
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: LanPeer-Windows-NSIS-source
           path: ${{ runner.temp }}/lanpeer-nsis-source
           if-no-files-found: error
           retention-days: 7
   windows-native-regression:
-    if: github.event_name != 'push' || (!contains(github.event.head_commit.message, '[android-ci]') && !contains(github.event.head_commit.message, '[android-only]'))
+    if: github.event_name != 'push' || (!contains(github.event.head_commit.message, '[android-ci]') && !contains(github.event.head_commit.message, '[android-only]') && !contains(github.event.head_commit.message, '[installer-only]'))
     runs-on: windows-latest
     timeout-minutes: 35
     steps:

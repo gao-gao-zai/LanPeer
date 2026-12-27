@@ -1,4 +1,4 @@
-﻿; LanPeer Tauri NSIS 自定义中文文案；保留标准安装逻辑、变量和兼容旧拼写。
+; LanPeer Tauri NSIS 自定义中文文案；保留标准安装逻辑、变量和兼容旧拼写。
 LangString addOrReinstall ${LANG_SIMPCHINESE} "添加或重新安装"
 LangString alreadyInstalled ${LANG_SIMPCHINESE} "已安装 LanPeer"
 LangString alreadyInstalledLong ${LANG_SIMPCHINESE} "已安装 ${PRODUCTNAME} ${VERSION}。请选择维护操作，然后点击下一步。"
