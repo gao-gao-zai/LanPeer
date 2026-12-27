@@ -1,0 +1,61 @@
+name: LanPeer Windows offline signing preparation
+on:
+  push:
+    branches: ["release-prep/windows-0.3.3"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  export-generated-installer:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: LanPeer-Windows-development
+          run-id: 52073651313
+          github-token: ${{ github.token }}
+          path: prior-build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+        working-directory: app
+      - run: npm run build
+        working-directory: app
+      - name: Reuse pinned original app binary
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem prior-build -Recurse -Filter '*.exe' | Select-Object -First 1
+          if ((Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower() -ne '1562470b992135680e8e7b704373cf9158cf3e8b7415b39f67e1163ccc1349dd') { throw 'wrong installer' }
+          $out = Join-Path (Get-Location) 'app/src-tauri/target/release'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          & 7z x $setup.FullName lanpeer.exe "-o$out" -y
+          if ($LASTEXITCODE -ne 0) { throw 'extract failed' }
+          if ((Get-FileHash "$out/lanpeer.exe" -Algorithm SHA256).Hash.ToLower() -ne '91388751ee625dd32b02c9ea4b93634b123001705ac5235bfb6ec1e4776ba3a9') { throw 'wrong app' }
+      - run: npm run tauri bundle -- --bundles nsis --ci --no-sign
+        working-directory: app
+      - name: Export generated installer script and resources (no secrets)
+        shell: pwsh
+        run: |
+          $source = Get-ChildItem app/src-tauri/target -Recurse -File -Filter installer.nsi | Select-Object -First 1
+          if (-not $source) { throw 'generated installer.nsi missing' }
+          $export = Join-Path $env:RUNNER_TEMP 'lanpeer-nsis-source'
+          New-Item -ItemType Directory -Force $export | Out-Null
+          Copy-Item "$($source.Directory.FullName)/*" $export -Recurse -Force
+          $cache = Join-Path $env:LOCALAPPDATA 'tauri'
+          if (Test-Path $cache) {
+            $plugins = Get-ChildItem $cache -Recurse -File -Filter nsis_tauri_utils.dll
+            foreach ($p in $plugins) { Copy-Item $p.FullName "$export/nsis_tauri_utils.dll" -Force }
+          }
+          Get-ChildItem $export -Recurse -File | ForEach-Object { Write-Output $_.Name }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LanPeer-Windows-NSIS-source
+          path: ${{ runner.temp }}/lanpeer-nsis-source
+          if-no-files-found: error
+          retention-days: 7
