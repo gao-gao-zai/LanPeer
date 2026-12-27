@@ -15,15 +15,15 @@ FIXTURE=r"""(() => {
  const now=Date.now(), mine='a'.repeat(64), phone='b'.repeat(64), laptop='c'.repeat(64), pad='d'.repeat(64), group='e'.repeat(64);
  const peers=[{id:phone,name:'我的手机',address:'192.168.1.24:45455',trusted:true},{id:laptop,name:'工作电脑',address:'192.168.1.33:45455',trusted:true},{id:pad,name:'平板',address:'192.168.1.25:45455',trusted:true}];
  const conversations=[{id:phone,title:'我的手机',group:false,last:'发你看看，原文件在这里。',updated:now-40000},{id:group,title:'家庭设备',group:true,last:'周末的照片已经整理好了',updated:now-230000},{id:laptop,title:'工作电脑',group:false,last:'项目资料.zip',updated:now-4000000},{id:pad,title:'平板',group:false,last:'可以开始传文件啦',updated:now-86400000}];
- const msg=(i,sender,text,filename='',size=0,folder=false,offset=0)=>({rowId:i,conversation:phone,message:{id:'msg'+i,sender,groupId:'',sentAt:now-1000000+offset,text,filename,fileSize:size,fileHash:'',folderArchive:folder},localFile:filename?'/test/'+filename:null,owned:false,outgoing:sender===mine,delivered:sender===mine&&i!==7?1:0,recipients:1});
- let rows=[msg(1,phone,'在电脑上收到消息了吗？','','',false,0),msg(2,mine,'收到了！现在连接很稳定。','','',false,80000),msg(3,mine,'文件直接发原图就好。','','',false,100000),msg(4,phone,'会议记录.pdf','会议记录.pdf',1843200,false,230000),msg(5,phone,'发你看看，原文件在这里。','','',false,240000),msg(6,mine,'谢谢，我已经保存了。','','',false,470000),msg(7,mine,'等会儿再把素材同步过去。','','',false,500000)];
- const snap={id:mine,port:45455,settings:{name:'我的电脑',autoReceive:true,maxReceiveBytes:8589934592},peers,groups:[{id:group,title:'家庭设备',owner:mine,members:[mine,phone,pad]}],conversations,offers:[{id:'offer',sender:phone,name:'原图合集.zip',size:32000000,received:0,status:'pending'}],outbox:[{messageId:'tx',peerId:laptop,status:'sending',sent:2400000,error:'',name:'项目资料.zip',total:12000000}]};
+ const msg=(i,sender,text,filename='',size=0,folder=false,offset=0)=>({rowId:i,conversation:phone,message:{id:'msg'+i,sender,groupId:'',sentAt:now-1000000+offset,text,filename,fileSize:size,fileHash:'',folderArchive:folder},localFile:filename?'/test/'+filename:null,owned:false,outgoing:sender===mine,delivered:sender===mine&&i!==7&&i!==6?1:0,recipients:1});
+ let rows=[msg(1,phone,'在电脑上收到消息了吗？','','',false,0),msg(2,mine,'收到了！现在连接很稳定。','','',false,80000),msg(3,mine,'文件直接发原图就好。','','',false,100000),msg(4,phone,'会议记录.pdf','会议记录.pdf',1843200,false,230000),msg(5,phone,'发你看看，原文件在这里。','','',false,240000),msg(6,mine,'','原图资料.zip',452*1024*1024,false,470000),msg(7,mine,'等会儿再把素材同步过去。','','',false,500000)];
+ const snap={id:mine,port:45455,settings:{name:'我的电脑',autoReceive:true,maxReceiveBytes:8589934592},peers,groups:[{id:group,title:'家庭设备',owner:mine,members:[mine,phone,pad]}],conversations,offers:[{id:'offer',sender:phone,name:'原图合集.zip',size:32000000,received:0,status:'pending'}],outbox:[{messageId:'tx',peerId:laptop,status:'sending',sent:2400000,error:'',name:'项目资料.zip',total:12000000},{messageId:'msg6',peerId:phone,status:'sending',sent:Math.round(452*1024*1024*.67),error:'',name:'原图资料.zip',total:452*1024*1024}]};
  window.__qaCalls=[];window.isTauri=true;window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
  window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'main'},currentWebview:{label:'main',windowLabel:'main'}},transformCallback:()=>42,unregisterCallback:()=>{},invoke:async(cmd,args={})=>{window.__qaCalls.push([cmd,args]);switch(cmd){
  case 'snapshot':return snap;
  case 'discoveries':return [[{id:phone,name:'我的手机',address:'192.168.1.24',port:45455},{id:'f'.repeat(64),name:'新设备',address:'192.168.1.50',port:45455}],null];
  case 'history':return (args.conversation===phone?rows:args.conversation===group?rows.slice(0,3):[]).filter(x=>!args.query||x.message.text.includes(args.query)||x.message.filename.includes(args.query));
- case 'send_text':rows.push(msg(rows.length+1,mine,args.text,'',0,false,600000));return 'sent';
+ case 'send_text':rows.push(msg(rows.length+1,mine,args.text,'',0,false,600000));return rows.at(-1).message.id;
  case 'delete_message':rows=rows.filter(x=>x.message.id!==args.id);return null;
  case 'pairing_code':return 'LP1.QA_FIXTURE_ONLY_abcdefghijklmnopqrstuvwxyz0123456789';
  case 'local_addresses':return ['192.168.1.20'];
@@ -33,6 +33,7 @@ FIXTURE=r"""(() => {
  case 'save_settings':snap.settings=args.settings;return null;
  case 'plugin:dialog|open':return '/test/selected.pdf';
  case 'send_file':return 'file-sent';
+ case 'transfer_control':return null;
  case 'plugin:event|listen':return 1;
  case 'plugin:event|unlisten':return null;
  default:return null;}}};
@@ -55,7 +56,12 @@ def test_layout(page, width, height, mobile):
     chat=page.get_by_role('button',name='我的手机',exact=False).first
     if mobile: chat.tap()
     else: chat.click()
-    page.get_by_text('会议记录.pdf',exact=True).first.wait_for()
+    page.get_by_text('原图资料.zip',exact=True).first.wait_for()
+    page.get_by_role('progressbar').first.wait_for()
+    assert page.get_by_role('progressbar').first.get_attribute('aria-valuenow')=='67'
+    assert page.locator('.bubble>.ink-outline').evaluate_all("nodes=>nodes.every(n=>getComputedStyle(n).position==='absolute'&&n.parentElement.scrollHeight<600)")
+    page.get_by_role('button',name='暂停发送').click()
+    page.wait_for_function("window.__qaCalls.some(x=>x[0]==='transfer_control'&&x[1].action==='pause'&&x[1].id==='msg6')")
     page.wait_for_timeout(450)
     page.screenshot(path=str(OUT/f'{prefix}-chat.png'),animations='disabled')
     assert page.locator('.composer').bounding_box()['y']+page.locator('.composer').bounding_box()['height']<=height+2
@@ -162,14 +168,14 @@ try:
     if os.getenv('CHROMIUM_PATH'):launch['executable_path']=os.environ['CHROMIUM_PATH']
     browser=pw.chromium.launch(**launch)
     for width,height,mobile in ((1152,780,False),(390,844,True)):
-        ctx=browser.new_context(viewport={'width':width,'height':height},is_mobile=mobile,has_touch=mobile,user_agent='Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36' if mobile else None)
+        ctx=browser.new_context(record_video_dir=str(OUT/'videos'),record_video_size={'width':width,'height':height},viewport={'width':width,'height':height},is_mobile=mobile,has_touch=mobile,user_agent='Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36' if mobile else None)
         test_layout(ctx.new_page(),width,height,mobile)
         ctx.close()
     page=browser.new_page(viewport={'width':360,'height':640},has_touch=True,reduced_motion='reduce')
     page.goto(BASE)
     page.get_by_text('开始第一段对话').wait_for()
     page.screenshot(path=str(OUT/'mobile-empty.png'),animations='disabled')
-    page.get_by_role('button',name='新建聊天').click()
+    page.get_by_role('button',name='新建聊天',exact=True).click()
     page.get_by_role('dialog').wait_for()
     assert page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches")
     assert page.evaluate("document.documentElement.scrollWidth===innerWidth")

@@ -97,3 +97,42 @@ implemented with CSS and the project's existing open-source line icons.
   Existing app data is not migrated or modified by this redesign. Compare
   certificates before installing over a prior version; don't uninstall an app
   with valuable history just to bypass signature mismatch.
+
+
+## 0.3 · I 轻盈线描 (user-selected)
+- Visual reference: the approved two-phone + Windows mock-up with custom-avatar variant.
+  No flattened reference artwork or cloned screenshots are used in the application.
+  Original vector path contours use porcelain white, ink outlines, warm orange
+  functional strokes and small pale yellow selection surfaces. Desktop top
+  navigation contains the existing four destinations; mobile bottom navigation
+  also preserves transfers. Compact Windows retains caption controls.
+- Static non-scaling SVG contours are laid over actual buttons/bubbles; they never
+  participate in layout or intercept input. Selection stroke reveal and subtle
+  fill reveal are short, geometry-stable. Navigation uses Motion layout transitions,
+  sending uses a small one-shot icon and newly acknowledged bubble motion, and
+  progress follows **reported bytes written**, not simulated transfer. There is no
+  looping ornament, random jitter, or high-frequency complex shape morph.
+  Reduced-motion preference and low-end devices (<=2 CPU threads or 2GB exposed
+  device memory) disable nonessential motion; true progress remains truthful.
+- Local avatar display preferences are optional; real raster images retain color
+  and alpha. The circular editor has zoom/position and pointer drag; it persists
+  bounded PNG by stable device/group ID and rejects non-raster input. Default
+  original line-art avatars remain available; presence dots are separate elements.
+  **This version does not exchange avatars with peers**. User-selected local
+  profile and per-peer display override are separate from certificates, the
+  chat database and local history backup. Future authenticated avatar exchange
+  should use additive optional protobuf fields on TLS delivery/ACK, certificate
+  identity as key, explicit publication, monotonic revision/reset, bounded
+  format and storage, legacy peer compatibility and replay/clear tests.
+  Do not add avatars to UDP/mDNS discovery or fetch remote URLs.
+- Existing IPC methods and message wire/database schema are unchanged. Real file
+  progress line/ring appears on outgoing message file cards when a matching
+  per-peer outbox entry exists; pause/resume invoke the existing backend and
+  multiple recipients retain their separate transfer controls. Incoming offers
+  continue to be managed in Transfers, since an unaccepted offer is not yet a
+  history row. Discovery status is only a nearby broadcast hint, not guaranteed
+  authenticated online presence. Browser QA uses synthetic fixture data.
+- Android package identifier remains com.gaozai.lanpeer; explicit versionCode
+  3000, versionName 0.3.0, native CI checks actual manifest and signer. Prior
+  CI debug keys were ephemeral; a new debug certificate cannot cover-install
+  over older builds signed differently. Do not uninstall valuable chat data.
