@@ -47,3 +47,17 @@ For a development build, check generated manifest includes INTERNET and network-
 8. Test real Windows and Android separately. Validate background/lockscreen restrictions before advertising notifications or always-on delivery.
 
 Cloud environment for initial work lacked GTK/WebKit dev libraries, Windows toolchain, Android SDK/NDK, and physical devices. Core and browser bundle are locally testable; native builds and manual device acceptance are separate.
+
+
+### Android target SDK compatibility (0.3.1)
+Tauri 2.13 currently generates targetSdk 37 by default. The 0.3.1 Android
+prototype deliberately targets 36 (compile SDK unchanged), because Android 17
+enforces the new local-network runtime permission for target 37 and this app's
+persistent raw UDP/mDNS and TCP protocol needs a complete permission request,
+denial/revocation/recovery UX before targeting 37. The official legacy target
+compatibility path uses INTERNET and does not declare/request ACCESS_LOCAL_NETWORK.
+`scripts/android-manifest.py` applies the pin and suppresses template permission
+merging. CI asserts actual APK target SDK 36 and absence of ACCESS_LOCAL_NETWORK.
+See https://developer.android.com/privacy-and-security/local-network-permission .
+Android 17 physical discovery / manual IP / receiving / reconnect tests remain
+required; target-37 adoption requires permission-gated startup and denial recovery.

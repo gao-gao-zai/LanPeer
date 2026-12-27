@@ -136,3 +136,36 @@ implemented with CSS and the project's existing open-source line icons.
   3000, versionName 0.3.0, native CI checks actual manifest and signer. Prior
   CI debug keys were ephemeral; a new debug certificate cannot cover-install
   over older builds signed differently. Do not uninstall valuable chat data.
+
+## 0.3.1 · Continuous motion revision
+The 0.3.0 style is retained; interaction mechanics are replaced rather than
+simply shortening springs. The 0.3.1 implementation uses:
+- A single persistent navigation stroke and selected-conversation outline,
+  animated between measured positions with a 235ms non-overshooting cubic
+  curve (.20,.72,.24,1). No unmount/reveal on each change; stable row hitboxes.
+- Compact conversation list and detail are live DOM layers with a 245ms
+  translate3d transition. The list remains in place under the entering detail;
+  exiting detail slides right while the list returns. Exactly one Chat remains
+  mounted through its exit, with pointer/keyboard/drag interaction disabled
+  immediately, then it is released. Rapid re-entry cancels the release timer.
+  Nonselected history is bounded to 12 conversations/100 recent rows in memory,
+  avoiding text flicker on revisit; database is still source of truth.
+- Tabs preserve the persistent header/navigation, switching content directly
+  instead of hiding then fading. Desktop chat content settles by 5px only.
+  Composer tray height moves continuously with scroll anchoring, without fade;
+  controls compress by 1px/1.5%, success plane and bubble settle once with
+  no overshoot. Progress animation is exclusively driven by reported bytes.
+- No View Transition screenshot API: an early prototype was measured to cause
+  substantially worse cold mobile cadence. A11y reduced motion, devices with
+  <=2 exposed CPU threads or 2GB memory, and repeated long interaction frames
+  disable nonessential transitions for the session. The runtime scheduler only
+  samples rAF for a short user-initiated window, never an idle polling loop.
+- `scripts/motion-regression.py` uses actual Chromium production app bundles
+  with synthetic IPC, compares the pinned previous bundle (optional
+  LANPEER_BASELINE_DIST), measures rAF intervals and rapid changes, checks a
+  single persistent selection/underline/panel, no transform overshoot,
+  native-action payloads, reduced motion, legacy webview without snapshot
+  APIs, hardware-limited and 4x CPU pressure. These headless measurements
+  are not real-device FPS; low hardware falls back deliberately.
+- 0.3.1 package uses versionCode 3001 and targetSdk 36 for documented
+  Android 17 compatibility until full target-37 permission UX is implemented.

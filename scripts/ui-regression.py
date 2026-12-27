@@ -65,6 +65,8 @@ def test_layout(page, width, height, mobile):
     page.wait_for_timeout(450)
     page.screenshot(path=str(OUT/f'{prefix}-chat.png'),animations='disabled')
     assert page.locator('.composer').bounding_box()['y']+page.locator('.composer').bounding_box()['height']<=height+2
+    assert page.locator('.chat-header').bounding_box()['y']>=-1
+    if mobile:assert abs(page.locator('.composer').bounding_box()['y']+page.locator('.composer').bounding_box()['height']-height)<5
     page.get_by_role('button',name='添加附件').click()
     page.get_by_role('button',name='文件 / 图片').wait_for()
     page.wait_for_timeout(350)
