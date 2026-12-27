@@ -1,10 +1,10 @@
 {
   "$schema":"https://schema.tauri.app/config/2",
-  "productName":"LanPeer","version":"0.3.1","identifier":"com.gaozai.lanpeer",
+  "productName":"LanPeer","version":"0.3.2","identifier":"com.gaozai.lanpeer",
   "build":{"beforeDevCommand":"npm run dev","devUrl":"http://127.0.0.1:1420","beforeBuildCommand":"npm run build","frontendDist":"../dist"},
   "app":{
     "windows":[{"label":"main","title":"LanPeer","width":1080,"height":720,"minWidth":380,"minHeight":500,"decorations":false,"resizable":true}],
     "security":{"csp":"default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost https://asset.localhost data:; media-src 'self' asset: http://asset.localhost https://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'","assetProtocol":{"enable":true,"scope":["$APPDATA/lanpeer/files/**"]}}
   },
-  "bundle":{"android":{"versionCode":3001},"active":true,"targets":"all","icon":["icons/icon.png","icons/icon.ico"]}
+  "bundle":{"android":{"versionCode":3002},"active":true,"targets":"all","icon":["icons/icon.png","icons/icon.ico"]}
 }

@@ -169,3 +169,7 @@ simply shortening springs. The 0.3.1 implementation uses:
   are not real-device FPS; low hardware falls back deliberately.
 - 0.3.1 package uses versionCode 3001 and targetSdk 36 for documented
   Android 17 compatibility until full target-37 permission UX is implemented.
+
+### 0.3.2 approved I motion
+
+Desktop conversation outline and independent 66px navigation stroke follow a bounded continuous route; fast retargets coalesce. Settings offers Auto or no animation, persisted locally. Committed message flights are interruptible on navigation, scroll, resize, pointer interaction and motion changes, and never indicate delivery. Transfer traces use actual progress, freeze on pause. Production snapshot polling remains one second.

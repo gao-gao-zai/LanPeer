@@ -447,17 +447,17 @@ input[type=checkbox]{accent-color:var(--accent);cursor:pointer}.check-label{disp
  .conversation-pane,.main-grid.chat-open .conversation-pane{
    position:absolute;inset:0 0 calc(68px + env(safe-area-inset-bottom)) 0;display:flex;z-index:1;
    transform:translate3d(0,0,0);visibility:visible;
-   transition:transform .245s var(--flow-ease),visibility 0s linear 0s;
+   transition:transform .19s var(--flow-ease),visibility 0s linear 0s;
  }
- .main-grid.chat-open .conversation-pane{transform:translate3d(-18%,0,0);visibility:hidden;pointer-events:none;transition:transform .245s var(--flow-ease),visibility 0s linear .245s}
+ .main-grid.chat-open .conversation-pane{transform:translate3d(-18%,0,0);visibility:hidden;pointer-events:none;transition:transform .19s var(--flow-ease),visibility 0s linear .19s}
  .chat-content,.main-grid.chat-open .chat-content{
    position:absolute;inset:0;display:flex;z-index:4;
    transform:translate3d(100%,0,0);visibility:hidden;pointer-events:none;
-   transition:transform .245s var(--flow-ease),visibility 0s linear .245s;
+   transition:transform .19s var(--flow-ease),visibility 0s linear .19s;
  }
- .main-grid.chat-open .chat-content{transform:translate3d(0,0,0);visibility:visible;pointer-events:auto;transition:transform .245s var(--flow-ease),visibility 0s linear 0s}
- .compact-nav,.main-grid.chat-open .compact-nav{position:absolute;left:0;right:0;bottom:0;display:flex;z-index:3;visibility:visible;transform:translate3d(0,0,0);transition:transform .245s var(--flow-ease),visibility 0s linear 0s}
- .main-grid.chat-open .compact-nav{transform:translate3d(0,100%,0);visibility:hidden;pointer-events:none;transition:transform .245s var(--flow-ease),visibility 0s linear .245s}
+ .main-grid.chat-open .chat-content{transform:translate3d(0,0,0);visibility:visible;pointer-events:auto;transition:transform .19s var(--flow-ease),visibility 0s linear 0s}
+ .compact-nav,.main-grid.chat-open .compact-nav{position:absolute;left:0;right:0;bottom:0;display:flex;z-index:3;visibility:visible;transform:translate3d(0,0,0);transition:transform .19s var(--flow-ease),visibility 0s linear 0s}
+ .main-grid.chat-open .compact-nav{transform:translate3d(0,100%,0);visibility:hidden;pointer-events:none;transition:transform .19s var(--flow-ease),visibility 0s linear .19s}
  .full-page{position:absolute;inset:0 0 calc(68px + env(safe-area-inset-bottom)) 0;display:block;z-index:1}
  .chat-content,.conversation-pane,.full-page{view-transition-name:none!important}
 }
@@ -472,3 +472,48 @@ input[type=checkbox]{accent-color:var(--accent);cursor:pointer}.check-label{disp
  .app-shell,.main-grid,.main-grid.chat-open{overflow:clip}
  .chat-content,.main-grid.chat-open .chat-content{width:100%;height:100%}
 }
+
+/* Isolated visual prototype: not part of the release. */
+.travel-ink { will-change: transform; }
+.travel-ink svg { overflow:visible; }
+.fresh-bubble { animation:none!important; }
+.fresh-bubble.ink-in-flight {visibility:hidden}
+.fresh-bubble.ink-arrived {visibility:visible}
+:root[data-motion=limited] .fresh-bubble {visibility:visible}
+.ink-flight {position:fixed!important;z-index:999;pointer-events:none;isolation:isolate;margin:0;visibility:visible;animation:none!important;will-change:transform;}
+.ink-flight .ink-fill {fill:var(--out-ink)}
+.ink-flight .ink-stroke {stroke:var(--ink);stroke-width:1.5}
+.ink-flight p{color:#fff}
+.traced-progress .progress-ink{stroke-width:2.9;stroke-linecap:round;}
+.traced-progress.paused .progress-ink,.traced-progress.paused circle{opacity:.66}
+@media(prefers-reduced-motion:reduce){.fresh-bubble{visibility:visible}}
+
+.fresh-bubble.ink-in-flight + .bubble-footer{visibility:hidden}
+:root[data-motion=limited] .fresh-bubble + .bubble-footer{visibility:visible}
+
+/* One uninterrupted travelling line, with independently settled paper highlight. */
+.unwind-ink{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none;z-index:0}
+.unwind-stroke{vector-effect:non-scaling-stroke}
+.ink-flight .ink-coat { position:absolute;inset:0;padding:inherit;isolation:isolate;z-index:2;pointer-events:none;clip-path:inset(0 100% 0 0); }
+.ink-flight .ink-coat p { color:#fff; }
+.tray-ink{display:block;width:100%;height:11px;overflow:visible;pointer-events:none}
+.attachment-tray{overflow:hidden}
+.material-nav-line{position:absolute;left:0;bottom:0;width:100%;height:16px;overflow:visible;pointer-events:none;z-index:3;}
+.material-nav-stroke{vector-effect:non-scaling-stroke}
+@media(max-width:699px){.compact-nav .material-nav-line{bottom:1px}}
+
+.motion-setting{margin-top:21px;padding-top:17px;border-top:1px solid var(--line)}
+.motion-setting-title{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px}
+.motion-setting-title strong{font-size:15px;color:var(--text)}
+.motion-state{font-size:12px;color:var(--accent-text);font-weight:600}
+.motion-choice{display:flex;gap:7px;max-width:400px;min-height:44px;margin:10px 0 7px}
+.motion-choice button{flex:1;display:flex;align-items:center;justify-content:space-between;gap:9px;padding:10px 14px;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:12px;font-size:14px;font-weight:550}
+.motion-choice button.selected{border:1.5px solid var(--accent);color:var(--accent-text);background:var(--selected-paper)}
+.motion-choice button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.motion-hint{font-size:12px!important}
+:root[data-motion=limited] *, :root[data-motion=limited] *::before, :root[data-motion=limited] *::after{animation-delay:0s!important;transition-delay:0s!important;animation-iteration-count:1!important;}
+
+/* Visual selection is immediate through text color; the one physical
+   outline stays visible even during a rapid keyboard/mouse burst. */
+.chat-list[data-ink-motion="open"] .conversation-item:hover{background:transparent!important}
+.chat-list[data-ink-motion="open"] .conversation-item.selected .conversation-text strong{color:var(--accent-text)}

@@ -101,7 +101,7 @@ jobs:
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" > "$RUNNER_TEMP/lanpeer-badging.txt"
           grep -E "^package:|^sdkVersion:|^targetSdkVersion:|^native-code:" "$RUNNER_TEMP/lanpeer-badging.txt"
-          grep -q "package: name='com.gaozai.lanpeer' versionCode='3001' versionName='0.3.1'" "$RUNNER_TEMP/lanpeer-badging.txt"
+          grep -q "package: name='com.gaozai.lanpeer' versionCode='3002' versionName='0.3.2'" "$RUNNER_TEMP/lanpeer-badging.txt"
           grep -q "^targetSdkVersion:'36'$" "$RUNNER_TEMP/lanpeer-badging.txt"
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump permissions "$apk" > "$RUNNER_TEMP/lanpeer-permissions.txt"
           cat "$RUNNER_TEMP/lanpeer-permissions.txt"

@@ -17,12 +17,28 @@ const pages=[{id:'chats' as const,name:'聊天',icon:MessageCircle},{id:'devices
 const weakDevice=typeof navigator!=='undefined'&&((navigator.hardwareConcurrency>0&&navigator.hardwareConcurrency<=2)||(typeof (navigator as Navigator&{deviceMemory?:number}).deviceMemory==='number'&&(navigator as Navigator&{deviceMemory?:number}).deviceMemory!<=2));
 let runtimeLimited=false;let budgetRaf=0;
 const observeBudget=(listener:()=>void)=>{window.addEventListener('lanpeer:motion-budget',listener);return()=>window.removeEventListener('lanpeer:motion-budget',listener)};
-function useReducedMotion(){const limited=useSyncExternalStore(observeBudget,()=>runtimeLimited,()=>false);return Boolean(useSystemReducedMotion()||weakDevice||limited)}
+type MotionPreference='auto'|'none';
+const motionStorageKey='lanpeer-motion-preference';
+let motionPreference:MotionPreference=(()=>{try{return localStorage.getItem(motionStorageKey)==='none'?'none':'auto'}catch{return 'auto'}})();
+const observePreference=(listener:()=>void)=>{window.addEventListener('lanpeer:motion-pref',listener);return()=>window.removeEventListener('lanpeer:motion-pref',listener)};
+function useMotionPreference(){return useSyncExternalStore(observePreference,()=>motionPreference,()=> 'auto' as MotionPreference)}
+function setMotionPreference(next:MotionPreference){
+ if(next===motionPreference)return;motionPreference=next;
+ try{localStorage.setItem(motionStorageKey,next)}catch{/* session-only fallback */}
+ if(next==='none'){
+   document.documentElement.dataset.motion='limited';
+   if(budgetRaf){cancelAnimationFrame(budgetRaf);budgetRaf=0}
+   document.querySelectorAll('.ink-flight').forEach(el=>{el.getAnimations({subtree:true}).forEach(a=>a.cancel());el.remove()});
+   document.querySelectorAll('.fresh-bubble').forEach(el=>el.classList.add('ink-arrived'));
+ }
+ window.dispatchEvent(new Event('lanpeer:motion-pref'));
+}
+function useReducedMotion(){const limited=useSyncExternalStore(observeBudget,()=>runtimeLimited,()=>false);const preference=useMotionPreference();return Boolean(useSystemReducedMotion()||weakDevice||limited||preference==='none')}
 // Sample only during a user interaction; never run an idle frame loop. Repeated long frames
 // disable ornament motion for this session instead of fighting the device.
-function watchMotionBudget(){if(runtimeLimited||weakDevice||budgetRaf||matchMedia('(prefers-reduced-motion: reduce)').matches)return;const start=performance.now();let last=start;let stalls=0;const tick=(t:number)=>{const gap=t-last;last=t;if(gap>65)stalls++;if(stalls>=2||gap>250){runtimeLimited=true;budgetRaf=0;window.dispatchEvent(new Event('lanpeer:motion-budget'));return}if(t-start<340)budgetRaf=requestAnimationFrame(tick);else budgetRaf=0};budgetRaf=requestAnimationFrame(tick)}
+function watchMotionBudget(){if(motionPreference==='none'||runtimeLimited||weakDevice||budgetRaf||matchMedia('(prefers-reduced-motion: reduce)').matches)return;const start=performance.now();let last=start;let stalls=0;const tick=(t:number)=>{const gap=t-last;last=t;if(gap>65)stalls++;if(stalls>=2||gap>250){runtimeLimited=true;budgetRaf=0;window.dispatchEvent(new Event('lanpeer:motion-budget'));return}if(t-start<340)budgetRaf=requestAnimationFrame(tick);else budgetRaf=0};budgetRaf=requestAnimationFrame(tick)}
 const flowEase=[.20,.72,.24,1] as const;
-const flow={duration:.235,ease:flowEase};
+const flow={duration:.17,ease:flowEase};
 const draftCache=new Map<string,string>();
 const historyCache=new Map<string,MessageView[]>();
 function rememberHistory(conversation:string,rows:MessageView[]){historyCache.delete(conversation);historyCache.set(conversation,rows.slice(-100));while(historyCache.size>12){const first=historyCache.keys().next().value;if(first)historyCache.delete(first);else break}}
@@ -37,12 +53,316 @@ function SketchIcon({name,size=24}:{name:Page;size?:number}){return <svg width={
 function Nav({page,pending,navigate,compact=false,inactive=false}:{page:Page;pending:number;navigate:(p:Page)=>void;compact?:boolean;inactive?:boolean}){
  const reduced=useReducedMotion();const nav=useRef<HTMLElement>(null);const [ink,setInk]=useState<{x:number;scale:number}|null>(null);
  useLayoutEffect(()=>{const el=nav.current;if(!el)return;const update=()=>{const button=el.querySelector<HTMLElement>('[aria-current="page"]');if(!button||!el.clientWidth)return;const a=el.getBoundingClientRect(),b=button.getBoundingClientRect();const x=b.left-a.left+b.width/2-32;const scale=Math.min(1.15,Math.max(.72,(b.width-12)/64));setInk(prev=>prev&&Math.abs(prev.x-x)<.1&&Math.abs(prev.scale-scale)<.01?prev:{x,scale})};update();const ro=new ResizeObserver(update);ro.observe(el);return()=>ro.disconnect()},[page]);
- return <nav ref={nav} inert={inactive} className={'ink-nav '+(compact?'compact-nav':'desktop-nav')} aria-label="主导航">{pages.map(({id,name})=><button key={id} type="button" aria-label={name} title={name} onClick={()=>navigate(id)} className={'rail-button '+(page===id?'active':'')} aria-current={page===id?'page':undefined}><SketchIcon name={id}/><span>{id==='chats'?'消息':name}</span>{id==='transfers'&&pending>0&&<i>{pending>9?'9+':pending}</i>}</button>)}{ink&&<motion.span className="nav-ink-track" aria-hidden="true" initial={false} animate={{x:ink.x,scaleX:ink.scale}} transition={reduced?{duration:0}:flow}><InkLine/></motion.span>}</nav>
+ return <nav ref={nav} inert={inactive} className={'ink-nav '+(compact?'compact-nav':'desktop-nav')} aria-label="主导航">{pages.map(({id,name})=><button key={id} type="button" aria-label={name} title={name} onClick={()=>navigate(id)} className={'rail-button '+(page===id?'active':'')} aria-current={page===id?'page':undefined}><SketchIcon name={id}/><span>{id==='chats'?'消息':name}</span>{id==='transfers'&&pending>0&&<i>{pending>9?'9+':pending}</i>}</button>)}{ink&&<NavInk pos={ink.x+32} reduced={reduced}/>}</nav>
+}
+function navTravelProgress(x:number){
+ const f=clamp01(x),ramp=.18,v=1/(1-ramp);
+ return f<ramp?v*f*f/(2*ramp):f>1-ramp?1-v*(1-f)*(1-f)/(2*ramp):v*(f-ramp/2);
+}
+type NavTarget={pos:number;seed:number;shape:Point[]};
+type NavRoute={route:Arc;origin:Point[];dest:Point[];oldLength:number;newLength:number;duration:number;frame:(progress:number)=>Point[]};
+function navTarget(pos:number,seed:number):NavTarget{return {pos,seed,shape:navStrand(pos,8,0,0,seed)}}
+function orientNav(points:Point[],direction:number){return (points.at(-1)!.x-points[0].x)*direction>=0?points:[...points].reverse()}
+function makeNavRoute(start:NavTarget,end:NavTarget):NavRoute{
+ const dir=Math.sign(end.pos-start.pos)||1,origin=orientNav(start.shape,dir),dest=orientNav(end.shape,dir);
+ const a=origin.at(-1)!,b=dest[0],dx=b.x-a.x,gap=Math.abs(dx);
+ const knots:Point[]=[a];
+ const sign=(Math.floor(end.seed*4)%2===0?1:-1);
+ // The path stays in the navigation gutter. For long journeys two
+ // gentle bends let the head and tail visibly travel the same curve.
+ if(gap>112){knots.push(P(lerp(a.x,b.x,.34),8-sign*(2.4+end.seed*1.5)),P(lerp(a.x,b.x,.68),8+sign*(2.4+end.seed*1.5)))}
+ else knots.push(P(lerp(a.x,b.x,.5),8+sign*(2.0+end.seed*1.4)));
+ knots.push(b);
+ const incoming=origin.at(-2)??a,outgoing=dest[1]??b;
+ const startSlope=(a.y-incoming.y)/(a.x-incoming.x||dir),endSlope=(outgoing.y-b.y)/(outgoing.x-b.x||dir);
+ const control=(point:Point,slope:number,x:number)=>{
+   let safeX=x;if(Math.abs(slope*x)>3.9)safeX=Math.sign(x)*3.9/Math.abs(slope);
+   return P(point.x+safeX,point.y+slope*safeX);
+ };
+ const link=[a];
+ for(let i=1;i<knots.length;i++){
+   const u=knots[i-1],v=knots[i],step=(v.x-u.x)*.34;
+   const c1=i===1?control(u,startSlope,step):P(u.x+step,u.y);
+   const c2=i===knots.length-1?control(v,endSlope,-step):P(v.x-step,v.y);
+   for(let j=1;j<=32;j++)link.push(cubic(u,c1,c2,v,j/32));
+ }
+ const A=arc(origin),B=arc(dest),route=arc([...origin,...link.slice(1),...dest.slice(1)]);
+ const duration=Math.round(Math.max(315,Math.min(475,240+Math.abs(end.pos-start.pos)*.70)));
+ return {route,origin,dest,oldLength:A.length,newLength:B.length,duration,frame(progress:number){
+   const q=clamp01(progress);if(q===0)return origin;if(q===1)return dest;
+   const head=lerp(A.length,route.length,q),length=lerp(A.length,B.length,q);
+   // Every material point follows this SAME immutable path, offset only
+   // by arc length. The tail cannot cut a corner or invent another curve.
+   return arcWindow(route,head-length,head);
+ }};
+}
+type NavRun={a:NavTarget;b:NavTarget;route:NavRoute;progress:number;from:number;to:number;startMs:number;ms:number;settling:boolean};
+class NavFollowController{
+ stable:NavTarget;latest:NavTarget;run:NavRun|null=null;
+ routeCount=0;maxRoute=0;
+ constructor(pos:number,seed:number){this.stable=navTarget(pos,seed);this.latest=this.stable}
+ same(a:NavTarget,b:NavTarget){return Math.abs(a.pos-b.pos)<.35}
+ private begin(target:NavTarget,now:number){
+   // Tiny changes are layout/resize corrections, not navigation jumps.
+   if(Math.abs(this.stable.pos-target.pos)<67){this.stable=target;this.run=null;return}
+   const route=makeNavRoute(this.stable,target);this.routeCount++;this.maxRoute=Math.max(this.maxRoute,route.route.length);
+   this.run={a:this.stable,b:target,route,progress:0,from:0,to:1,startMs:now,ms:route.duration,settling:false};
+ }
+ private retween(r:NavRun,to:number,now:number,settling:boolean){
+   if(r.to===to&&r.settling===settling)return;
+   r.from=r.progress;r.to=to;r.startMs=now;r.ms=Math.max(55,Math.abs(to-r.progress)*r.route.duration*(settling?.82:1));r.settling=settling;
+ }
+ select(pos:number,seed:number,now:number,reduced=false){
+   const target=Math.abs(pos-this.latest.pos)<.35?this.latest:navTarget(pos,seed);this.latest=target;
+   if(reduced){this.run=null;this.stable=target;return this.stable.shape}
+   this.step(now);
+   const r=this.run;
+   if(!r){if(!this.same(this.stable,target))this.begin(target,now);return this.step(now)}
+   // Preserve the active route rather than appending a second route.
+   // A reversal uses the same material curve backwards; an unrelated click
+   // only changes the latest pending destination until a clean endpoint.
+   if(this.same(target,r.a)){this.latest=r.a;this.retween(r,0,now,true)}
+   else if(this.same(target,r.b)){this.latest=r.b;this.retween(r,1,now,r.settling)}
+   else if(!r.settling)this.retween(r,r.progress<.5?0:1,now,true);
+   return r.route.frame(r.progress);
+ }
+ step(now:number):Point[]{
+   const r=this.run;if(!r)return this.stable.shape;
+   const f=clamp01((now-r.startMs)/r.ms),q=lerp(r.from,r.to,navTravelProgress(f));r.progress=q;
+   if(f<1)return r.route.frame(q);
+   this.stable=r.to<.5?r.a:r.b;this.run=null;
+   if(!this.same(this.stable,this.latest))this.begin(this.latest,now);
+   const next=this.run as NavRun|null;return next?next.route.frame(0):this.stable.shape;
+ }
+}
+function NavInk({pos,reduced}:{pos:number;reduced:boolean}){
+ const path=useRef<SVGPathElement>(null),controller=useRef<NavFollowController|null>(null),seed=useRef(Math.random()),lastPos=useRef(pos),raf=useRef(0),generation=useRef(0);
+ useLayoutEffect(()=>{
+   const el=path.current;if(!el)return;if(raf.current)cancelAnimationFrame(raf.current);const token=++generation.current;
+   if(Math.abs(pos-lastPos.current)>.35){seed.current=newInkSeed(seed.current);lastPos.current=pos}
+   const c=controller.current??(controller.current=new NavFollowController(pos,seed.current));
+   const paint=(pts:Point[])=>el.setAttribute('d',strokeD(pts));
+   paint(c.select(pos,seed.current,performance.now(),reduced));
+   const tick=(ts:number)=>{if(token!==generation.current)return;paint(c.step(ts));if(c.run&&!reduced)raf.current=requestAnimationFrame(tick);else raf.current=0};
+   if(c.run&&!reduced)raf.current=requestAnimationFrame(tick);
+   return()=>{generation.current++;if(raf.current)cancelAnimationFrame(raf.current);raf.current=0};
+ },[pos,reduced]);
+ return <svg className="material-nav-line" aria-hidden="true"><path ref={path} stroke="var(--accent)" className="material-nav-stroke" fill="none" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round"/></svg>
 }
 function ConversationOutline({activeId,listRef,revision}:{activeId:string|null;listRef:React.RefObject<HTMLDivElement|null>;revision:string}){
  const reduced=useReducedMotion();const [pos,setPos]=useState<{x:number;y:number;width:number;height:number}|null>(null);
- useLayoutEffect(()=>{const list=listRef.current;if(!list)return;const update=()=>{const row=activeId?Array.from(list.querySelectorAll<HTMLElement>('[data-chat-id]')).find(x=>x.dataset.chatId===activeId):undefined;if(!row||!list.clientWidth){setPos(null);return}const rect=row.getBoundingClientRect(),parent=list.getBoundingClientRect();const next={x:rect.left-parent.left+list.scrollLeft-1,y:rect.top-parent.top+list.scrollTop+2,width:rect.width+2,height:rect.height-4};setPos(prev=>prev&&Object.keys(next).every(k=>Math.abs(prev[k as keyof typeof prev]-next[k as keyof typeof next])<.5)?prev:next)};update();const ro=new ResizeObserver(update);ro.observe(list);const target=activeId?Array.from(list.querySelectorAll<HTMLElement>('[data-chat-id]')).find(x=>x.dataset.chatId===activeId):undefined;if(target)ro.observe(target);return()=>ro.disconnect()},[activeId,revision,listRef]);
- return pos?<motion.div aria-hidden="true" className="conversation-ink-frame" initial={false} animate={{x:pos.x,y:pos.y,width:pos.width,height:pos.height}} transition={reduced?{duration:0}:flow}><InkOutline kind="selection"/></motion.div>:null
+ useLayoutEffect(()=>{let raf=0;let observer:ResizeObserver|null=null;const mount=()=>{const list=listRef.current;if(!list){raf=requestAnimationFrame(mount);return}const update=()=>{const row=activeId?Array.from(list.querySelectorAll<HTMLElement>('[data-chat-id]')).find(x=>x.dataset.chatId===activeId):undefined;if(!row||!list.clientWidth){setPos(null);return}const rect=row.getBoundingClientRect(),parent=list.getBoundingClientRect();const next={x:rect.left-parent.left+list.scrollLeft-1,y:rect.top-parent.top+list.scrollTop+2,width:rect.width+2,height:rect.height-4};setPos(prev=>prev&&Object.keys(next).every(k=>Math.abs(prev[k as keyof typeof prev]-next[k as keyof typeof prev])<.5)?prev:next)};update();const ro=new ResizeObserver(update);observer=ro;ro.observe(list);const target=activeId?Array.from(list.querySelectorAll<HTMLElement>('[data-chat-id]')).find(x=>x.dataset.chatId===activeId):undefined;if(target)ro.observe(target)};mount();return()=>{cancelAnimationFrame(raf);observer?.disconnect()}},[activeId,revision,listRef]);
+ return pos&&pos.width>4&&pos.height>4?<TravelInk pos={pos} reduced={reduced}/>:null
+}
+type InkRect={x:number;y:number;width:number;height:number};
+type Point={x:number;y:number};
+type Arc={pts:Point[];dist:number[];length:number};
+const P=(x:number,y:number):Point=>({x,y});
+const lerp=(a:number,b:number,t:number)=>a+(b-a)*t;
+const mix=(a:Point,b:Point,t:number)=>P(lerp(a.x,b.x,t),lerp(a.y,b.y,t));
+const clamp01=(x:number)=>Math.max(0,Math.min(1,x));
+const smooth=(x:number)=>{const t=clamp01(x);return t*t*(3-2*t)};
+function cubic(a:Point,b:Point,c:Point,d:Point,t:number){const u=1-t;return P(u*u*u*a.x+3*u*u*t*b.x+3*u*t*t*c.x+t*t*t*d.x,u*u*u*a.y+3*u*u*t*b.y+3*u*t*t*c.y+t*t*t*d.y)}
+function arc(points:Point[]):Arc{const pts=points.filter((p,i)=>!i||Math.hypot(p.x-points[i-1].x,p.y-points[i-1].y)>.0001),dist=[0];for(let i=1;i<pts.length;i++)dist.push(dist[i-1]+Math.hypot(pts[i].x-pts[i-1].x,pts[i].y-pts[i-1].y));return {pts,dist,length:dist.at(-1)||0}}
+function pointAt(a:Arc,l:number){if(l<=0)return a.pts[0];if(l>=a.length)return a.pts.at(-1)!;let low=0,hi=a.pts.length-1;while(hi-low>1){const mid=(low+hi)>>1;if(a.dist[mid]<l)low=mid;else hi=mid}return mix(a.pts[low],a.pts[hi],(l-a.dist[low])/(a.dist[hi]-a.dist[low]))}
+// One continuous arc-length window moves along a single route: the leading
+// endpoint advances exactly as far as the trailing endpoint. No erase/reveal.
+function arcWindow(route:Arc,from:number,to:number){
+ from=Math.max(0,Math.min(route.length,from));to=Math.max(from,Math.min(route.length,to));
+ const pts=[pointAt(route,from)];for(let i=1;i<route.pts.length-1;i++)if(route.dist[i]>from&&route.dist[i]<to)pts.push(route.pts[i]);pts.push(pointAt(route,to));return pts
+}
+function strokeD(pts:Point[]){return pts.map((p,i)=>(i?'L':'M')+p.x.toFixed(2)+' '+p.y.toFixed(2)).join(' ')}
+// Same calm fixed contour as I, with a purposeful seam at the right side.
+function outline(r:InkRect){
+ const q=(x:number,y:number)=>P(r.x+r.width*x/100,r.y+r.height*y/100);
+ const start=q(98,51);const segments=[
+  [q(98,68),q(98,83),q(95,90)], [q(93,96),q(88,96),q(83,97)],
+  [q(65,96),q(34,100),q(13,96)], [q(5,95),q(2,90),q(2,80)],
+  [q(2,62),q(3,39),q(3,23)], [q(3,10),q(7,4),q(18,4)],
+  [q(42,1),q(68,5),q(87,5)], [q(95,5),q(98,11),q(98,23)], [q(98,33),q(98,43),start]
+ ];const points=[start];let prev=start;
+ for(const [b,c,d] of segments){for(let j=1;j<=15;j++)points.push(cubic(prev,b,c,d,j/15));prev=d}
+ return points;
+}
+function newInkSeed(previous:number,oldForRow?:number){
+ const prior=Math.floor(previous*4),row=oldForRow===undefined?-1:Math.floor(oldForRow*4);
+ const choices=[0,1,2,3].filter(n=>n!==prior&&n!==row);
+ return (choices[Math.floor(Math.random()*choices.length)]+Math.random())/4;
+}
+function variedOutline(rect:InkRect,seed:number){
+ const base=outline(rect),res=arc(base),n=base.length-1;
+ const family=Math.floor(seed*4),detail=seed*4-family;
+ // Controlled families: arched, asymmetric, reverse arch and gentle wave.
+ const phase=family*Math.PI/2+(detail-.5)*.62,phase2=family*Math.PI/2+detail*1.8;
+ const amp=4.1+detail*1.3,amp2=1.25+detail*.7;
+ const bent=base.slice(0,n).map((p,i)=>{
+   const prev=base[(i+n-1)%n],next=base[(i+1)%n],dx=next.x-prev.x,dy=next.y-prev.y,mag=Math.hypot(dx,dy)||1;
+   const u=res.dist[i]/res.length;const wave=amp*Math.sin(2*Math.PI*u*2+phase)+amp2*Math.sin(2*Math.PI*u*3+phase2)+1.75*Math.cos(2*Math.PI*u+phase);const distanceToSeam=Math.min(u,1-u)*res.length;const envelope=smooth((distanceToSeam-25)/44);const offset=lerp(.7*Math.sin(phase),wave,envelope);
+   return P(p.x-dy/mag*offset,p.y+dx/mag*offset);
+ });
+ bent.push({...bent[0]});
+ const L=arc(bent).length,scale=res.length/L,c=centroid(bent);
+ let result=bent.map(p=>P(c.x+(p.x-c.x)*scale,c.y+(p.y-c.y)*scale));
+ const shift=Math.max(0,1-Math.min(...result.map(p=>p.y)));if(shift)result=result.map(p=>P(p.x,p.y+shift));
+ return result;
+}
+function centroid(pts:Point[]){return P(pts.reduce((a,b)=>a+b.x,0)/pts.length,pts.reduce((a,b)=>a+b.y,0)/pts.length)}
+function normalizedAngle(a:number,ref:number){return a+Math.round((ref-a)/(2*Math.PI))*Math.PI*2}
+type Rope={angles:number[];weights:number[];length:number;center:Point};
+function ropeModel(points:Point[],segments=140):Rope{
+ const r=arc(points);
+ const pts=Array.from({length:segments+1},(_,i)=>pointAt(r,r.length*i/segments));
+ const angles:number[]=[],lens:number[]=[];
+ for(let i=1;i<pts.length;i++){const dx=pts[i].x-pts[i-1].x,dy=pts[i].y-pts[i-1].y;let a=Math.atan2(dy,dx);if(angles.length)a=normalizedAngle(a,angles.at(-1)!);angles.push(a);lens.push(Math.hypot(dx,dy))}
+ const length=lens.reduce((a,b)=>a+b,0);return {angles,weights:lens.map(x=>x/length),length,center:centroid(pts)}
+}
+function chain(angles:number[],weights:number[],center:Point,length:number){
+ const pts=[P(0,0)],total=weights.reduce((a,b)=>a+b,0);
+ for(let i=0;i<angles.length;i++){const prev=pts[i];const l=length*weights[i]/total;pts.push(P(prev.x+Math.cos(angles[i])*l,prev.y+Math.sin(angles[i])*l))}
+ const c=centroid(pts);return pts.map(q=>P(q.x+center.x-c.x,q.y+center.y-c.y));
+}
+function blendRope(a:Rope,b:Rope,t:number,center:Point,length:number){
+ const offset=normalizedAngle(b.angles[0],a.angles[0])-b.angles[0];
+ return chain(a.angles.map((x,i)=>lerp(x,b.angles[i]+offset,t)),a.weights.map((x,i)=>lerp(x,b.weights[i],t)),center,length);
+}
+// Open, single, roughly horizontal hairpin. Same string is bent into this
+// continuous curve (rather than being trimmed or redrawn).
+function hairpin(r:InkRect){
+ const w=r.width, h=Math.max(45,r.height*1.14),cy=r.y+r.height/2, x=r.x;
+ let prev=P(x+w*.88,cy+h*.82);const pts=[prev];
+ const seg=[
+ [P(x+w*.72,cy+h*.53),P(x+w*.37,cy+h*1.10),P(x+w*.20,cy+h*.70)],
+ [P(x+w*.035,cy+h*.35),P(x+w*.045,cy-h*.47),P(x+w*.16,cy-h*.70)],
+ [P(x+w*.35,cy-h*1.03),P(x+w*.63,cy-h*.44),P(x+w*.87,cy-h*.91)]
+ ];
+ for(const [b,c,d] of seg){for(let j=1;j<=40;j++)pts.push(cubic(prev,b,c,d,j/40));prev=d}
+ return pts;
+}
+function navStrand(x:number,y:number,bend:number,direction:number,seed=0){
+ const N=42,angles=Array.from({length:N},(_,i)=>{const q=i/(N-1);const family=Math.floor(seed*4),detail=seed*4-family;return -.36*Math.cos(q*2*Math.PI+family*Math.PI/2+detail*.26)+.10*Math.sin(q*Math.PI*4+family*.95)+bend*Math.sin(q*2*Math.PI+direction*.5)});return chain(angles,Array(N).fill(1/N),P(x,y),66);
+}
+type InkTarget={rect:InkRect;shape:Point[];seed:number};
+type InkRun={start:InkTarget;end:InkTarget;origin:Point[];destination:Point[];route:Arc;oldLength:number;bridgeLength:number;newLength:number;normalMs:number;progress:number;from:number;to:number;started:number;ms:number;settling:boolean};
+const sameRect=(a:InkRect,b:InkRect)=>Math.abs(a.x-b.x)<.5&&Math.abs(a.y-b.y)<.5&&Math.abs(a.width-b.width)<.5&&Math.abs(a.height-b.height)<.5;
+function TravelInk({pos,reduced}:{pos:InkRect;reduced:boolean}){
+ const svg=useRef<SVGSVGElement>(null),trace=useRef<SVGPathElement>(null),priorFill=useRef<SVGPathElement>(null),nextFill=useRef<SVGPathElement>(null),nib=useRef<SVGCircleElement>(null);
+ const seed=useRef(Math.random()),rowSeeds=useRef(new Map<number,number>());const [initialTarget]=useState<InkTarget>(()=>({rect:pos,shape:variedOutline(pos,seed.current),seed:seed.current}));const initial=useRef(initialTarget);
+ const stable=useRef(initial.current),latest=useRef(initial.current),run=useRef<InkRun|null>(null),raf=useRef(0),mounted=useRef(false),reduceNow=useRef(reduced);reduceNow.current=reduced;
+ const paint=(pts:Point[],oldOpacity:number,newOpacity:number,travel:boolean,tip:boolean)=>{
+   trace.current?.setAttribute('d',strokeD(pts)+(travel?'':' Z'));
+   if(priorFill.current)priorFill.current.style.opacity=String(oldOpacity);
+   if(nextFill.current)nextFill.current.style.opacity=String(newOpacity);
+   const end=pts.at(-1)!,start=pts[0],gap=Math.hypot(end.x-start.x,end.y-start.y);
+   if(nib.current){nib.current.setAttribute('cx',String(end.x));nib.current.setAttribute('cy',String(end.y));nib.current.setAttribute('opacity',travel&&tip?String(Math.min(.9,gap/22)):'0')}
+   if(svg.current){svg.current.dataset.travel=travel?'open':'closed';const host=svg.current.parentElement;if(host)host.dataset.inkMotion=travel?'open':'closed'}
+ };
+ const commit=(target:InkTarget)=>{
+    stable.current=target;priorFill.current?.setAttribute('d',strokeD(target.shape)+' Z');nextFill.current?.setAttribute('d',strokeD(target.shape)+' Z');paint(target.shape,0,1,false,false);
+ };
+ const cancel=()=>{if(raf.current)cancelAnimationFrame(raf.current);raf.current=0;run.current=null};
+ const retween=(r:InkRun,to:number,settling:boolean)=>{
+    // No new route is added. Retrace the same exact physical strand to its
+    // nearest clean seam. During a burst, only the latest destination survives.
+    if(r.to===to&&r.settling===settling)return;
+    r.from=r.progress;r.to=to;r.started=performance.now();r.ms=Math.max(50,Math.abs(to-r.progress)*r.normalMs*(settling?.82:1));r.settling=settling;
+ };
+ const begin=(target:InkTarget)=>{
+   if(reduceNow.current||sameRect(stable.current.rect,target.rect)){commit(target);return}
+   const S=stable.current,T=target,dir=Math.sign(T.rect.y-S.rect.y)||1;
+   const origin=dir>0?S.shape:[...S.shape].reverse(),dest=dir>0?T.shape:[...T.shape].reverse(),a=origin.at(-1)!,b=dest[0],dy=b.y-a.y;
+   const rail=Math.min((svg.current?.clientWidth??T.rect.width+T.rect.x)-5,Math.max(a.x,b.x)+3.4+T.seed*4.2),link=[a];
+   const mid=P(rail,(a.y+b.y)/2);const c1=P(a.x,a.y+dy*.19),c2=P(rail,mid.y-dy*.16),c3=P(rail,mid.y+dy*.16),c4=P(b.x,b.y-dy*.19);
+   for(let j=1;j<=24;j++)link.push(cubic(a,c1,c2,mid,j/24));for(let j=1;j<=24;j++)link.push(cubic(mid,c3,c4,b,j/24));
+   const A=arc(origin),C=arc(link),B=arc(dest),route=arc([...origin,...link.slice(1),...dest.slice(1)]);
+   const ms=Math.min(445,305+Math.abs(dy)*.37);
+   priorFill.current?.setAttribute('d',strokeD(S.shape)+' Z');nextFill.current?.setAttribute('d',strokeD(T.shape)+' Z');
+   if(svg.current){svg.current.dataset.travelDuration=String(ms);svg.current.dataset.routeLength=String(route.length);svg.current.dataset.routeRuns=String(Number(svg.current.dataset.routeRuns||0)+1)}
+   run.current={start:S,end:T,origin,destination:dest,route,oldLength:A.length,bridgeLength:C.length,newLength:B.length,normalMs:ms,progress:0,from:0,to:1,started:performance.now(),ms,settling:false};
+   paint(origin,1,0,true,true);
+   const tick=(ts:number)=>{
+      const r=run.current;if(!r){raf.current=0;return}
+      if(reduceNow.current){cancel();commit(latest.current);return}
+      const f=clamp01((ts-r.started)/r.ms),q=lerp(r.from,r.to,smooth(f));r.progress=q;
+      const length=lerp(r.oldLength,r.newLength,q),head=lerp(r.oldLength,r.route.length,q),tail=head-length;
+      const consumed=clamp01(tail/r.oldLength),drawn=clamp01((head-r.oldLength-r.bridgeLength)/r.newLength);
+      paint(arcWindow(r.route,tail,head),1-smooth(consumed/.47),smooth((drawn-.19)/.72),true,r.to>r.from);
+      if(f<1){raf.current=requestAnimationFrame(tick);return}
+      const settled=r.to<.5?r.start:r.end;run.current=null;raf.current=0;commit(settled);
+      // Once a clean seam is reached, go directly to the latest target.
+      if(!sameRect(settled.rect,latest.current.rect))begin(latest.current);
+   };raf.current=requestAnimationFrame(tick)
+ };
+ useLayoutEffect(()=>{
+    let T:InkTarget;const prev=latest.current;
+    if(!mounted.current){mounted.current=true;T=initial.current;commit(T);return}
+    if(sameRect(prev.rect,pos)){T=prev}
+    else{
+      const key=Math.round(pos.y+pos.height/2);seed.current=newInkSeed(seed.current,rowSeeds.current.get(key));rowSeeds.current.set(key,seed.current);if(rowSeeds.current.size>48)rowSeeds.current.delete(rowSeeds.current.keys().next().value!);
+      T={rect:pos,shape:variedOutline(pos,seed.current),seed:seed.current};
+    }
+    latest.current=T;
+    if(reduced){cancel();commit(T);return}
+    const r=run.current;
+    if(!r){if(!sameRect(stable.current.rect,T.rect))begin(T);else if(stable.current!==T)commit(T);return}
+    if(sameRect(T.rect,r.end.rect)){latest.current=r.end;retween(r,1,r.settling);return}
+    if(sameRect(T.rect,r.start.rect)){latest.current=r.start;retween(r,0,true);return}
+    if(!r.settling)retween(r,r.progress<.5?0:1,true);
+    // Existing route is immutable until its endpoint. Unrelated clicks
+    // only replace latest.current, never append, restart or enqueue.
+ },[pos,reduced]);
+ useLayoutEffect(()=>()=>{cancel();mounted.current=false},[]);
+ return <svg className="unwind-ink material-rope" ref={svg} aria-hidden="true"><path ref={priorFill} fill="var(--selected-paper)" opacity="0"/><path ref={nextFill} fill="var(--selected-paper)" opacity="0"/><path ref={trace} className="unwind-stroke" fill="none" stroke="var(--ink)" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round"/><circle ref={nib} r="2.4" fill="var(--accent)" opacity="0"/></svg>
+}
+type SendOrigin={x:number;y:number};
+const motionDisabled=()=>motionPreference==='none'||runtimeLimited||weakDevice||matchMedia('(prefers-reduced-motion: reduce)').matches;
+function travelMessage(origin:SendOrigin,id:string,host:HTMLDivElement){
+ if(motionDisabled())return ()=>{};const frameStart=performance.now();let cancelled=false;let frame=0;let ghost:HTMLElement|null=null;let target:HTMLElement|null=null;
+ const media=matchMedia('(prefers-reduced-motion: reduce)');const cancel=()=>{cancelled=true;cancelAnimationFrame(frame);target?.classList.remove('ink-in-flight');ghost?.getAnimations({subtree:true}).forEach(a=>a.cancel());ghost?.remove();host.removeEventListener('scroll',cancel);window.removeEventListener('resize',cancel);window.removeEventListener('lanpeer:motion-pref',cancel);window.removeEventListener('lanpeer:motion-budget',cancel);window.removeEventListener('pointerdown',cancel,true);document.removeEventListener('visibilitychange',cancel);media.removeEventListener('change',cancel);};
+ window.addEventListener('resize',cancel);window.addEventListener('lanpeer:motion-pref',cancel);window.addEventListener('lanpeer:motion-budget',cancel);window.addEventListener('pointerdown',cancel,true);document.addEventListener('visibilitychange',cancel);media.addEventListener('change',cancel);
+ const find=()=>{
+   if(cancelled||motionDisabled()||!host.isConnected){cancel();return}
+   target=host.querySelector<HTMLElement>('.fresh-bubble[data-message-id="'+CSS.escape(id)+'"]');
+   if(!target){if(performance.now()-frameStart<320)frame=requestAnimationFrame(find);else cancel();return}
+   const row=target;
+   // Wait for the virtual row to settle and scroll to its final position.
+   frame=requestAnimationFrame(()=>{frame=requestAnimationFrame(()=>{
+      if(cancelled||motionDisabled()||!row.isConnected){cancel();return}
+      const dst=row.getBoundingClientRect();const bounds=host.getBoundingClientRect();
+      if(!dst.width||dst.bottom>bounds.bottom||dst.top<bounds.top){cancel();return}
+      try{const copy=row.cloneNode(true) as HTMLElement;ghost=copy;host.addEventListener('scroll',cancel,{passive:true});
+      copy.className='bubble ink-flight';
+      copy.removeAttribute('data-message-id');copy.setAttribute('aria-hidden','true');copy.inert=true;
+      Object.assign(copy.style,{left:dst.x+'px',top:dst.y+'px',width:dst.width+'px',height:dst.height+'px'});
+      document.body.append(copy);row.classList.add('ink-in-flight');
+      const dx=Math.max(-dst.x+9,Math.min(innerWidth-dst.right-9,origin.x-dst.x));
+      const ty=origin.y-dst.y;
+      const anim=copy.animate([{transform:`translate3d(${dx}px,${ty}px,0)`},{transform:'translate3d(0,0,0)'}],{duration:310,easing:'cubic-bezier(.23,.75,.23,1)',fill:'both'});
+      const stroke=copy.querySelector<SVGPathElement>('.ink-stroke');
+      if(stroke){const len=stroke.getTotalLength();const sample=Array.from({length:300},(_,i)=>{const p=stroke.getPointAtLength(len*i/300);return P(p.x*dst.width/100,p.y*dst.height/100)});
+        let seam=0;for(let i=1;i<sample.length;i++)if(Math.hypot(sample[i].x-dst.width*.97,sample[i].y-dst.height*.5)<Math.hypot(sample[seam].x-dst.width*.97,sample[seam].y-dst.height*.5))seam=i;
+        const dest=[...sample.slice(seam),...sample.slice(0,seam),sample[seam]],B=ropeModel(dest,100);
+        const H=ropeModel(hairpin({x:0,y:0,width:dst.width,height:Math.max(26,dst.height*.52)}),100);
+        const begin=performance.now(),len0=B.length,c=B.center;
+        const tick=(ts:number)=>{if(cancelled||!copy.isConnected)return;const f=clamp01((ts-begin)/290);const pts=blendRope(H,B,smooth(f),c,len0);stroke.setAttribute('d',strokeD(pts.map(p=>P(p.x/dst.width*100,p.y/dst.height*100))));if(f<1)frame=requestAnimationFrame(tick);else stroke.setAttribute('d',strokeD(dest.map(p=>P(p.x/dst.width*100,p.y/dst.height*100))))};tick(begin);
+      }
+      const originalFill=copy.querySelector<SVGPathElement>('.ink-fill');
+      if(stroke){stroke.setAttribute('pathLength','1');stroke.style.strokeDasharray='1 1';stroke.animate([{strokeDasharray:'.14 1',strokeDashoffset:'-.17'},{strokeDasharray:'1 1',strokeDashoffset:'0'}],{duration:440,easing:'cubic-bezier(.22,.62,.24,1)',fill:'both'})}
+      if(originalFill)originalFill.style.fill='var(--paper)';
+      const text=copy.querySelector<HTMLElement>('p');if(text)text.style.color='var(--ink)';
+      // A paper/dark ink layer shares the same clipping geometry as its white text,
+      // so the type always remains readable as the interior is inked in.
+      const layer=document.createElement('div');layer.className='ink-coat';layer.setAttribute('aria-hidden','true');
+      const art=copy.querySelector('svg.ink-outline')?.cloneNode(true) as SVGElement|undefined;
+      if(art){art.querySelector('.ink-stroke')?.remove();const f=art.querySelector<SVGPathElement>('.ink-fill');if(f)f.style.fill='var(--out-ink)';layer.append(art)}
+      if(text){const copy=text.cloneNode(true) as HTMLElement;copy.style.color='var(--paper)';layer.append(copy)}
+      copy.append(layer);
+      layer.animate([{clipPath:'inset(0 100% 0 0)'},{clipPath:'inset(0 0% 0 0)'}],{delay:175,duration:131,easing:'cubic-bezier(.33,.65,.25,1)',fill:'both'});
+      const done=cancel;
+      anim.finished.then(done,done);
+      }catch{cancel()}
+   })});
+ };
+ frame=requestAnimationFrame(find);return cancel;
 }
 function IconButton({title,children,onClick,disabled=false,className=''}:{title:string;children:ReactNode;onClick?:()=>void;disabled?:boolean;className?:string}){return <button className={'icon-button '+className} aria-label={title} title={title} type="button" onClick={onClick} disabled={disabled}>{children}</button>}
 function Modal({title,description,children,onClose,wide=false}:{title:string;description:string;children:ReactNode;onClose:()=>void;wide?:boolean}){return <Dialog.Root open onOpenChange={v=>{if(!v)onClose()}}><Dialog.Portal><Dialog.Overlay className="overlay"/><Dialog.Content className={'dialog '+(wide?'wide':'')} onOpenAutoFocus={e=>{if(matchMedia('(max-width:699px)').matches)e.preventDefault()}}><div className="dialog-head"><Dialog.Title>{title}</Dialog.Title><Dialog.Close asChild><IconButton title="关闭"><X size={20}/></IconButton></Dialog.Close></div><Dialog.Description className="muted dialog-description">{description}</Dialog.Description>{children}</Dialog.Content></Dialog.Portal></Dialog.Root>}
@@ -68,7 +388,7 @@ export function App(){
   const allChats=[...snapshot.conversations,...snapshot.peers.filter(p=>p.trusted&&!snapshot.conversations.some(c=>c.id===p.id)).map(p=>({id:p.id,title:p.name,group:false,last:'',updated:0}))];
   const conversation=allChats.find(x=>x.id===selected);
   const narrow=()=>matchMedia('(max-width:699px)').matches;
-  const closeChat=useCallback((fromHistory=false)=>{cancelClose();setChatOpen(false);if(!fromHistory&&window.history.state?.lanpeerChat){expectedPop.current=true;window.history.back()}if(reduced){setSelected(null)}else{closeTimer.current=setTimeout(()=>{if(!compactOpenRef.current)setSelected(null);closeTimer.current=null},270)}},[reduced]);
+  const closeChat=useCallback((fromHistory=false)=>{cancelClose();setChatOpen(false);if(!fromHistory&&window.history.state?.lanpeerChat){expectedPop.current=true;window.history.back()}if(reduced){setSelected(null)}else{closeTimer.current=setTimeout(()=>{if(!compactOpenRef.current)setSelected(null);closeTimer.current=null},218)}},[reduced]);
   const choose=(id:string)=>{watchMotionBudget();cancelClose();setSelected(id);setRecentSelection(id);setPage('chats');setDialog(null);if(narrow()){ensureHistoryEntry();setChatOpen(true)}};
   const back=()=>{watchMotionBudget();if(narrow())closeChat();else setSelected(null)};
   const navigate=(id:Page)=>{if(id!==page){watchMotionBudget();if(narrow()&&compactOpenRef.current)closeChat();setPage(id)}};
@@ -133,7 +453,8 @@ function MultiDialog({snapshot,onClose,report}:{snapshot:Snapshot;onClose:()=>vo
   return <Modal title="发送至多个设备" description="每台设备收到独立私聊消息，不创建群组。" onClose={onClose}><textarea rows={3} value={text} placeholder="发送消息" onChange={e=>setText(e.target.value)}/><div className="section-row"><button className="secondary" disabled={!native||working} onClick={async()=>{try{const selected=await open({multiple:true});if(selected)setPaths(Array.isArray(selected)?selected:[selected])}catch(e){report(String(e))}}}><Paperclip size={17}/>选择文件</button><label className="check-label"><input type="checkbox" checked={keep} disabled={android} onChange={e=>setKeep(e.target.checked)}/>{android?"Android 文档保留副本":"保留副本"}</label></div>{paths.length>0&&<p className="muted">已选择 {paths.length} 个文件 <button className="text-button" onClick={()=>setPaths([])}>清除</button></p>}<div className="pick-list">{snapshot.peers.filter(p=>p.trusted).map(p=><label className="pick-row" key={p.id}><Avatar id={p.id} name={p.name} size={30}/><span>{p.name}</span><input type="checkbox" checked={targets.includes(p.id)} onChange={e=>setTargets(t=>e.target.checked?[...t,p.id]:t.filter(x=>x!==p.id))}/></label>)}</div>{toast&&<div className="inline-error">{toast}</div>}<div className="dialog-footer"><button className="secondary" onClick={onClose}>取消</button><button className="primary" disabled={!native||!targets.length||(!text.trim()&&!paths.length)||working||batchBusy} onClick={async()=>{setBatchBusy(true);let sent=0;const expected=targets.length*(paths.length+(text.trim()?1:0));for(const conversation of targets){if(text.trim()&&await run(()=>call<string>('send_text',{conversation,text})))sent++;for(const path of paths){if(await run(()=>call<string>('send_file',{conversation,path,keepCopy:keep})))sent++}}report(`已加入 ${sent}/${expected} 个独立发送任务`);setBatchBusy(false);onClose()}}>加入发送队列</button></div></Modal>
 }
 function Chat({active,conversation,snapshot,onBack,onMulti,report}:{active:boolean;conversation:Conversation;snapshot:Snapshot;onBack:()=>void;onMulti:()=>void;report:(s:string)=>void}){
-  const [draft,setDraft]=useState(()=>draftCache.get(conversation.id)||'');const [sendPulse,setSendPulse]=useState(0);const [freshMessage,setFreshMessage]=useState<string|null>(null);useEffect(()=>{if(!freshMessage)return;const timeout=setTimeout(()=>setFreshMessage(null),450);return()=>clearTimeout(timeout)},[freshMessage]);const [search,setSearch]=useState('');const [showSearch,setShowSearch]=useState(false);const [rows,setRows]=useState<MessageView[]>(()=>historyCache.get(conversation.id)||[]);
+  const flightCancel=useRef<(()=>void)|null>(null);const activeRef=useRef(active);activeRef.current=active;useEffect(()=>{activeRef.current=active;if(!active)flightCancel.current?.();return()=>{activeRef.current=false;flightCancel.current?.()}},[active,conversation.id]);
+  const [draft,setDraft]=useState(()=>draftCache.get(conversation.id)||'');const [sendPulse,setSendPulse]=useState(0);const [freshMessage,setFreshMessage]=useState<string|null>(null);useEffect(()=>{if(!freshMessage)return;const timeout=setTimeout(()=>setFreshMessage(null),950);return()=>clearTimeout(timeout)},[freshMessage]);const [search,setSearch]=useState('');const [showSearch,setShowSearch]=useState(false);const [rows,setRows]=useState<MessageView[]>(()=>historyCache.get(conversation.id)||[]);
   const [loading,setLoading]=useState(false);const [keep,setKeep]=useState(true);const [hasMore,setHasMore]=useState(true);const [attachments,setAttachments]=useState(false);const [atBottom,setAtBottom]=useState(true);const [dragging,setDragging]=useState(false);const textarea=useRef<HTMLTextAreaElement>(null);const searchInput=useRef<HTMLInputElement>(null);const nearby=useData(s=>s.nearby);const reduced=useReducedMotion();
   const [remove,setRemove]=useState<MessageView|null>(null);const [deleteOwned,setDeleteOwned]=useState(false);const [details,setDetails]=useState(false);const [avatarEdit,setAvatarEdit]=useState(false);const scroll=useRef<HTMLDivElement>(null);const loadingRef=useRef(false);
   const older=useRef<MessageView[]>([]);const attachedRef=useRef(false);const stickToBottom=useRef(true);const lastId=useRef('');const currentQuery=useRef(search);currentQuery.current=search;const refresh=useData(s=>s.refresh);
@@ -150,7 +471,7 @@ function Chat({active,conversation,snapshot,onBack,onMulti,report}:{active:boole
   useEffect(()=>{const el=scroll.current;if(!el)return;let frame=0;let height=el.clientHeight;const observer=new ResizeObserver(()=>{const changed=height!==el.clientHeight;height=el.clientHeight;if(changed&&stickToBottom.current&&rows.length){cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{if(stickToBottom.current)el.scrollTop=el.scrollHeight})}});observer.observe(el);return()=>{observer.disconnect();cancelAnimationFrame(frame)}},[rows.length,virtual]);
   const jumpBottom=()=>{stickToBottom.current=true;virtual.scrollToIndex(rows.length-1,{align:'end'});setAtBottom(true)};
 
-  const send=async(e?:FormEvent)=>{e?.preventDefault();if(!draft.trim()||loading||!native)return;watchMotionBudget();const text=draft;setLoading(true);try{const messageId=await call<string>('send_text',{conversation:conversation.id,text});setFreshMessage(messageId);setSendPulse(v=>v+1);setDraft('');attachedRef.current=false;await history();await refresh()}catch(e){report(String(e))}finally{setLoading(false)}};
+  const send=async(e?:FormEvent)=>{e?.preventDefault();if(!draft.trim()||loading||!native)return;watchMotionBudget();flightCancel.current?.();const text=draft;const r=textarea.current?.getBoundingClientRect();const origin=r?{x:r.x+3,y:r.y-2}:null;setLoading(true);try{const messageId=await call<string>('send_text',{conversation:conversation.id,text});setFreshMessage(messageId);setSendPulse(v=>v+1);setDraft('');attachedRef.current=false;await history();if(origin&&!reduced&&activeRef.current&&scroll.current){flightCancel.current?.();flightCancel.current=travelMessage(origin,messageId,scroll.current);}await refresh()}catch(e){report(String(e))}finally{setLoading(false)}};
   const sendPaths=useCallback(async(paths:string[])=>{if(!paths.length||!native)return;setLoading(true);try{for(const path of paths)await call('send_file',{conversation:conversation.id,path,keepCopy:keep});attachedRef.current=false;await history();await refresh()}catch(e){report(String(e))}finally{setLoading(false)}},[conversation.id,keep,history,refresh,report]);
   useEffect(()=>{if(!native||!active)return;let alive=true;let unlisten:undefined|(()=>void);void getCurrentWebview().onDragDropEvent(event=>{if(!alive)return;if(event.payload.type==='enter'||event.payload.type==='over')setDragging(true);if(event.payload.type==='leave')setDragging(false);if(event.payload.type==='drop'){setDragging(false);void sendPaths(event.payload.paths)}}).then(fn=>{if(alive)unlisten=fn;else fn()}).catch(e=>report(String(e)));return()=>{alive=false;unlisten?.()}},[sendPaths,report,active]);
   const selectFile=async(folder=false)=>{setAttachments(false);try{const files=await open({directory:folder,multiple:!folder});if(files)await sendPaths(Array.isArray(files)?files:[files])}catch(e){report(String(e))}};
@@ -169,7 +490,7 @@ function Chat({active,conversation,snapshot,onBack,onMulti,report}:{active:boole
     {dragging&&<div className="drop-overlay"><div><FolderOpen size={34}/><strong>松开以发送文件</strong><span>发送到 {title}</span></div></div>}
     </div>
     <form className="composer" onSubmit={send}>
-      <AnimatePresence initial={false}>{attachments&&<motion.div className="attachment-tray" initial={{height:0}} animate={{height:'auto'}} exit={{height:0}} transition={reduced?{duration:0}:flow}><div className="attachment-inner"><button type="button" disabled={loading||!native} onClick={()=>void selectFile()}><span><File size={23}/></span>文件 / 图片</button><button type="button" disabled={loading||!native||android} onClick={()=>void selectFile(true)}><span><Folder size={23}/></span>{android?'文件夹（电脑）':'文件夹'}</button><button type="button" onClick={()=>{setAttachments(false);onMulti()}}><span><Users size={23}/></span>多设备</button>{android?<span className="compose-keep"><ShieldCheck size={15}/> Android 文件将保留本机副本</span>:<label className="compose-keep"><input type="checkbox" checked={keep} onChange={e=>setKeep(e.target.checked)}/>保留文件副本</label>}</div></motion.div>}</AnimatePresence>
+      <AnimatePresence initial={false}>{attachments&&<motion.div className="attachment-tray" initial={{height:0}} animate={{height:'auto'}} exit={{height:0}} transition={reduced?{duration:0}:flow}><svg className="tray-ink" viewBox="0 0 300 12" preserveAspectRatio="none" aria-hidden="true"><motion.path d="M2 9 C47 4 76 7 123 5 S216 8 298 4" fill="none" stroke="var(--accent)" strokeWidth="1.5" strokeLinecap="round" vectorEffect="non-scaling-stroke" initial={{opacity:1}} animate={{opacity:1}} exit={{opacity:1}} transition={{duration:reduced?0:.34,ease:flowEase}}/></svg><div className="attachment-inner"><button type="button" disabled={loading||!native} onClick={()=>void selectFile()}><span><File size={23}/></span>文件 / 图片</button><button type="button" disabled={loading||!native||android} onClick={()=>void selectFile(true)}><span><Folder size={23}/></span>{android?'文件夹（电脑）':'文件夹'}</button><button type="button" onClick={()=>{setAttachments(false);onMulti()}}><span><Users size={23}/></span>多设备</button>{android?<span className="compose-keep"><ShieldCheck size={15}/> Android 文件将保留本机副本</span>:<label className="compose-keep"><input type="checkbox" checked={keep} onChange={e=>setKeep(e.target.checked)}/>保留文件副本</label>}</div></motion.div>}</AnimatePresence>
       <div className="composer-main"><IconButton title={attachments?'关闭附件菜单':'添加附件'} className={'attach-toggle '+(attachments?'opened':'')} onClick={()=>{watchMotionBudget();setAttachments(v=>!v)}}><motion.span animate={{rotate:attachments?45:0}} transition={reduced?{duration:0}:flow}><Plus size={23}/></motion.span></IconButton><textarea ref={textarea} value={draft} onChange={e=>setDraft(e.target.value)} onPaste={paste} rows={1} placeholder="发送消息" aria-label="输入消息" onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&(!matchMedia('(pointer:coarse)').matches||e.ctrlKey||e.metaKey)){e.preventDefault();void send()}}}/><motion.button type="submit" title="发送消息" aria-label="发送消息" className="send" disabled={!draft.trim()||loading||!native}>{loading?<Clock size={20}/>:<motion.span key={sendPulse} initial={sendPulse&&!reduced?{x:-2,y:4}:false} animate={{x:0,y:0}} transition={{duration:reduced?0:.18,ease:flowEase}}><Send size={27} strokeWidth={1.7}/></motion.span>}</motion.button></div>
       <div className="compose-bottom"><span>Enter 发送 · Shift + Enter 换行</span><div><IconButton title="发送文件" disabled={loading||!native} onClick={()=>void selectFile()}><Paperclip size={18}/></IconButton>{!android&&<IconButton title="发送文件夹" disabled={loading||!native} onClick={()=>void selectFile(true)}><Folder size={18}/></IconButton>}<IconButton title="发送至多个设备" onClick={onMulti}><Users size={18}/></IconButton></div></div>
     </form>
@@ -183,10 +504,10 @@ function MessageBubble({row,fresh,snapshot,grouped,groupChat,onRemove,report}:{r
   const name=row.outgoing?snapshot.settings.name:snapshot.peers.find(p=>p.id===m.sender)?.name||m.sender.slice(0,8);
   const queue=snapshot.outbox.filter(o=>o.messageId===m.id&&o.total>0);const single=queue.length===1?queue[0]:undefined;const realPct=single&&single.total?Math.max(0,Math.min(100,Math.round(single.sent/single.total*100))):0;const refresh=useData(s=>s.refresh);const control=async(action:string)=>{if(!single)return;try{await call('transfer_control',{id:m.id,peer:single.peerId,action});await refresh()}catch(e){report(String(e))}};const [confirmOpen,setConfirmOpen]=useState(false);const [menu,setMenu]=useState(false);const risky=/\.(exe|msi|bat|cmd|ps1|vbs|js|jse|wsf|wsh|lnk|scr|com|reg|hta|url|apk|sh|desktop)$/i.test(m.filename);const openFile=()=>{if(risky){setConfirmOpen(true);return}void call('open_attachment',{id:m.id,allowRisky:false}).catch(e=>report(String(e)))};
   const saveFile=async()=>{try{const path=await save({defaultPath:m.filename});if(path)await call('save_attachment',{id:m.id,path})}catch(e){report(String(e))}};
-  return <div className={'message-row '+(row.outgoing?'out':'in')+(grouped?' grouped':'')}>{!row.outgoing&&<span className={'message-avatar '+(grouped?'invisible':'')}><Avatar id={m.sender} name={name} size={36}/></span>}<div className="message-body">{groupChat&&!row.outgoing&&!grouped&&<div className="message-meta"><span>{name}</span></div>}<div className={'bubble '+(file?'file-bubble':'')+(fresh?' fresh-bubble':'')}><InkOutline kind={file?'file':row.outgoing?'out':'bubble'}/>
+  return <div className={'message-row '+(row.outgoing?'out':'in')+(grouped?' grouped':'')}>{!row.outgoing&&<span className={'message-avatar '+(grouped?'invisible':'')}><Avatar id={m.sender} name={name} size={36}/></span>}<div className="message-body">{groupChat&&!row.outgoing&&!grouped&&<div className="message-meta"><span>{name}</span></div>}<div data-message-id={m.id} className={'bubble '+(file?'file-bubble':'')+(fresh?' fresh-bubble':'')}><InkOutline kind={file?'file':row.outgoing?'out':'bubble'}/>
     {file?<>{row.owned&&row.localFile&&image&&<img className="media-preview" loading="lazy" src={convertFileSrc(row.localFile)} alt={m.filename} onClick={openFile}/>}
     {row.owned&&row.localFile&&video&&<video className="media-preview" preload="metadata" controls src={convertFileSrc(row.localFile)}/>}
-    <div className="file-card"><span className="file-icon">{m.folderArchive?<Folder size={24}/>:image?<ImageIcon size={22}/>:<FileText size={23}/>}</span><div><strong title={m.filename}>{m.filename}</strong><small>{formatBytes(m.fileSize)} · {m.folderArchive?'文件夹归档':'原文件'}</small></div><IconButton title="打开本地文件" onClick={openFile}><ExternalLink size={16}/></IconButton><IconButton title="另存为" onClick={()=>void saveFile()}><Download size={17}/></IconButton></div>{single&&<div className="inline-transfer"><div className="transfer-indicator"><ProgressRing value={realPct}/><span>{single.status==='sending'?'正在发送':single.status==='paused'?'已暂停':single.status==='queued'?'等待连接':'未送达'}</span>{['queued','sending'].includes(single.status)?<IconButton title="暂停发送" onClick={()=>void control('pause')}><Pause size={18}/></IconButton>:['paused','rejected','cancelled'].includes(single.status)?<IconButton title="重新尝试发送" onClick={()=>void control('resume')}><Play size={18}/></IconButton>:null}</div><ProgressLine value={realPct}/><small>{formatBytes(single.sent)} / {formatBytes(single.total)} · 写入连接</small></div>}{queue.length>1&&<div className="inline-transfer">多设备传输 · {queue.length} 项未送达，请在传输页管理</div>}</>:<p>{m.text}</p>}
+    <div className="file-card"><span className="file-icon">{m.folderArchive?<Folder size={24}/>:image?<ImageIcon size={22}/>:<FileText size={23}/>}</span><div><strong title={m.filename}>{m.filename}</strong><small>{formatBytes(m.fileSize)} · {m.folderArchive?'文件夹归档':'原文件'}</small></div><IconButton title="打开本地文件" onClick={openFile}><ExternalLink size={16}/></IconButton><IconButton title="另存为" onClick={()=>void saveFile()}><Download size={17}/></IconButton></div>{single&&<div className="inline-transfer"><div className="transfer-indicator"><ProgressRing value={realPct} paused={single.status==='paused'}/><span>{single.status==='sending'?'正在发送':single.status==='paused'?'已暂停':single.status==='queued'?'等待连接':'未送达'}</span>{['queued','sending'].includes(single.status)?<IconButton title="暂停发送" onClick={()=>void control('pause')}><Pause size={18}/></IconButton>:['paused','rejected','cancelled'].includes(single.status)?<IconButton title="重新尝试发送" onClick={()=>void control('resume')}><Play size={18}/></IconButton>:null}</div><ProgressLine value={realPct} paused={single.status==='paused'}/><small>{formatBytes(single.sent)} / {formatBytes(single.total)} · 写入连接</small></div>}{queue.length>1&&<div className="inline-transfer">多设备传输 · {queue.length} 项未送达，请在传输页管理</div>}</>:<p>{m.text}</p>}
     </div><div className="bubble-footer"><span>{time(m.sentAt)}</span>{row.outgoing&&(row.delivered===row.recipients&&row.delivered>0?<CheckCheck size={14}/>:<Clock size={13}/>)}<span className="delivery-status">{messageStatus(row)}</span><IconButton title="消息操作" onClick={()=>setMenu(true)}><MoreHorizontal size={17}/></IconButton></div></div>{menu&&<Modal title="消息操作" description={file?m.filename:'仅操作本机聊天记录。'} onClose={()=>setMenu(false)}><div className="action-list">{!file&&<button onClick={()=>{void navigator.clipboard.writeText(m.text).then(()=>report('已复制')).catch(()=>report('无法访问剪贴板'));setMenu(false)}}><span className="action-icon"><Copy size={20}/></span><span>复制文本</span></button>}<button className="destructive-action" onClick={()=>{setMenu(false);onRemove()}}><span className="action-icon"><Trash2 size={20}/></span><span>删除本地消息</span></button></div></Modal>}{confirmOpen&&<Modal title="打开潜在可执行文件" description="这个文件可能执行代码或启动安装器。仅在你信任来源且确认文件安全时继续；接收并不代表安全。" onClose={()=>setConfirmOpen(false)}><div className="dialog-footer"><button className="secondary" onClick={()=>setConfirmOpen(false)}>取消</button><button className="danger" onClick={()=>{setConfirmOpen(false);void call('open_attachment',{id:m.id,allowRisky:true}).catch(e=>report(String(e)))}}>仍然打开</button></div></Modal>}</div>
 }
 function Devices({snapshot,onPair,onChat,report}:{snapshot:Snapshot;onPair:(ip?:string)=>void;onChat:(id:string)=>void;report:(s:string)=>void}){
@@ -208,8 +529,22 @@ function Devices({snapshot,onPair,onChat,report}:{snapshot:Snapshot;onPair:(ip?:
     {edit&&<Modal title="更新设备地址" description="保存新地址不会改变已信任的证书指纹。支持私有地址及 CGNAT 虚拟局域网。" onClose={()=>setEdit(null)}><label className="field">IP<input value={edit.ip} onChange={e=>setEdit({...edit,ip:e.target.value})}/></label><label className="field">端口<input type="number" min="1" max="65535" value={edit.port} onChange={e=>setEdit({...edit,port:e.target.value})}/></label><div className="dialog-footer"><button className="secondary" onClick={()=>setEdit(null)}>取消</button><button className="primary" onClick={async()=>{try{await call('update_peer_ip',{id:edit.id,ip:edit.ip,port:Number(edit.port)});await refresh();setEdit(null)}catch(e){report(String(e))}}}>保存</button></div></Modal>}
   </>
 }
-function ProgressLine({value}:{value:number}){const reduced=useReducedMotion();const p=Math.max(0,Math.min(100,Number.isFinite(value)?value:0));return <svg className="sketch-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(p)} viewBox="0 0 200 14" preserveAspectRatio="none"><path d="M2 10 Q45 0 84 7 T144 8 Q176 7 198 2" className="progress-track-line" fill="none" vectorEffect="non-scaling-stroke"/><motion.path d="M2 10 Q45 0 84 7 T144 8 Q176 7 198 2" className="progress-ink" fill="none" vectorEffect="non-scaling-stroke" initial={false} animate={{pathLength:p/100}} transition={{duration:reduced?0:.28,ease:'easeOut'}}/></svg>}
-function ProgressRing({value}:{value:number}){const reduced=useReducedMotion();const p=Math.max(0,Math.min(100,Number.isFinite(value)?value:0));return <span className="sketch-ring"><svg viewBox="0 0 56 56" aria-hidden="true"><circle cx="28" cy="28" r="24" fill="none" className="progress-track-line"/><motion.circle cx="28" cy="28" r="24" transform="rotate(-90 28 28)" fill="none" className="progress-ink" initial={false} animate={{pathLength:p/100}} transition={{duration:reduced?0:.28,ease:'easeOut'}}/></svg><strong>{Math.round(p)}%</strong></span>}
+function ProgressLine({value,paused=false}:{value:number;paused?:boolean}){
+ const reduced=useReducedMotion(), ink=useRef<SVGPathElement>(null), nib=useRef<SVGCircleElement>(null);
+ const p=Math.max(0,Math.min(100,Number.isFinite(value)?value:0));
+ const live=useRef(p/100), raf=useRef(0);
+ const d="M3 10 C36 10 53 5 76 7 S111 9 134 7 S167 8 197 3";
+ useLayoutEffect(()=>{
+   const line=ink.current,point=nib.current;if(!line||!point)return;
+   const from=live.current,to=p/100;const start=performance.now(),len=line.getTotalLength();
+   const draw=(n:number)=>{line.setAttribute('stroke-dasharray',`${Math.max(.00001,n)} 1`);line.setAttribute('opacity',n>0?'1':'0');const pos=line.getPointAtLength(len*n);point.setAttribute('cx',String(pos.x));point.setAttribute('cy',String(pos.y));point.setAttribute('opacity',n>0&&n<1?'1':'0');live.current=n};
+   if(reduced||paused||Math.abs(from-to)<.0001){draw(to);return}
+   draw(from);const tick=(t:number)=>{const f=Math.max(0,Math.min(1,(t-start)/170));const smooth=1-Math.pow(1-f,2);draw(from+(to-from)*smooth);if(f<1)raf.current=requestAnimationFrame(tick)};
+   raf.current=requestAnimationFrame(tick);return()=>cancelAnimationFrame(raf.current);
+ },[p,reduced,paused]);
+ return <svg className={'sketch-progress traced-progress'+(paused?' paused':'')} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(p)} viewBox="0 0 200 14" preserveAspectRatio="none"><path d={d} className="progress-track-line" fill="none" vectorEffect="non-scaling-stroke"/><path ref={ink} d={d} pathLength="1" strokeDasharray={`${p/100} 1`} className="progress-ink" fill="none" vectorEffect="non-scaling-stroke"/><circle ref={nib} r="2.25" fill="var(--accent)" stroke="var(--paper)" strokeWidth=".6" vectorEffect="non-scaling-stroke"/></svg>
+}
+function ProgressRing({value,paused=false}:{value:number;paused?:boolean}){const reduced=useReducedMotion();const p=Math.max(0,Math.min(100,Number.isFinite(value)?value:0));return <span className="sketch-ring"><svg viewBox="0 0 56 56" aria-hidden="true"><circle cx="28" cy="28" r="24" fill="none" className="progress-track-line"/><motion.circle cx="28" cy="28" r="24" transform="rotate(-90 28 28)" fill="none" className="progress-ink" initial={false} animate={{pathLength:p/100}} transition={{duration:reduced||paused?0:.19,ease:'easeOut'}}/></svg><strong>{Math.round(p)}%</strong></span>}
 function useRates(snapshot:Snapshot){
  const previous=useRef(new Map<string,{bytes:number;at:number;rate:number}>());
  const [rates,setRates]=useState<Record<string,number>>({});
@@ -236,18 +571,19 @@ function Transfers({snapshot,report}:{snapshot:Snapshot;report:(s:string)=>void}
  {snapshot.offers.map(o=><article className="transfer-card" key={o.id}><div className="transfer-top"><span className="file-icon"><Download size={20}/></span><div><strong>{o.name}</strong><small>来自 {name(o.sender)} · {formatBytes(o.size)}</small></div><span className="pill">{o.status==='pending'?'等待批准':'等待/正在接收'}</span></div><ProgressLine value={o.size?o.received/o.size*100:0}/><div className="transfer-bottom"><span>{formatBytes(o.received)} / {formatBytes(o.size)}{rateLabel(rates['in:'+o.id],o.size,o.received)}</span>{o.status==='pending'&&<div><button className="secondary" onClick={()=>void decide(o.id,false)}>拒绝</button><button className="primary compact" onClick={()=>void decide(o.id,true)}>接收</button></div>}</div></article>)}
  {!snapshot.offers.length&&<div className="quiet-empty">没有待接收附件。</div>}
  <div className="section-row"><h2>发送队列 <span className="count">{snapshot.outbox.length}</span></h2></div>
- {snapshot.outbox.map(o=><article className="transfer-card" key={o.messageId+o.peerId}><div className="transfer-top"><span className="file-icon"><Send size={20}/></span><div><strong>{o.name||'消息'} → {name(o.peerId)}</strong><small>{formatBytes(o.sent)}{o.total?(' / '+formatBytes(o.total)):''} 已写入连接{rateLabel(rates['out:'+o.messageId+o.peerId],o.total,o.sent)}</small></div><span className="pill">{({queued:'排队中',sending:'发送中',paused:'已暂停',rejected:'对方拒绝',cancelled:'已取消'} as Record<string,string>)[o.status]||o.status}</span></div>{o.total>0&&<ProgressLine value={o.sent/o.total*100}/>}{o.error&&<p className="muted">{o.error}</p>}<div className="transfer-bottom"><span>未确认前不视为送达</span><div>{['queued','sending'].includes(o.status)&&<IconButton title="暂停" onClick={()=>void control(o.messageId,o.peerId,'pause')}><Pause size={18}/></IconButton>}</div><div>{['paused','rejected','queued','cancelled'].includes(o.status)&&<IconButton title="重新尝试" onClick={()=>void control(o.messageId,o.peerId,'resume')}><Play size={18}/></IconButton>}</div>{o.status!=='cancelled'&&<IconButton title="取消" onClick={()=>void control(o.messageId,o.peerId,'cancel')}><X size={18}/></IconButton>}</div></article>)}
+ {snapshot.outbox.map(o=><article className="transfer-card" key={o.messageId+o.peerId}><div className="transfer-top"><span className="file-icon"><Send size={20}/></span><div><strong>{o.name||'消息'} → {name(o.peerId)}</strong><small>{formatBytes(o.sent)}{o.total?(' / '+formatBytes(o.total)):''} 已写入连接{rateLabel(rates['out:'+o.messageId+o.peerId],o.total,o.sent)}</small></div><span className="pill">{({queued:'排队中',sending:'发送中',paused:'已暂停',rejected:'对方拒绝',cancelled:'已取消'} as Record<string,string>)[o.status]||o.status}</span></div>{o.total>0&&<ProgressLine value={o.sent/o.total*100} paused={o.status==='paused'}/>}{o.error&&<p className="muted">{o.error}</p>}<div className="transfer-bottom"><span>未确认前不视为送达</span><div>{['queued','sending'].includes(o.status)&&<IconButton title="暂停" onClick={()=>void control(o.messageId,o.peerId,'pause')}><Pause size={18}/></IconButton>}</div><div>{['paused','rejected','queued','cancelled'].includes(o.status)&&<IconButton title="重新尝试" onClick={()=>void control(o.messageId,o.peerId,'resume')}><Play size={18}/></IconButton>}</div>{o.status!=='cancelled'&&<IconButton title="取消" onClick={()=>void control(o.messageId,o.peerId,'cancel')}><X size={18}/></IconButton>}</div></article>)}
  {!snapshot.outbox.length&&<div className="quiet-empty"><CheckCheck size={18}/>没有待发送任务。</div>}
  </>
 }
 function SettingsPage({snapshot,report,theme,setTheme}:{snapshot:Snapshot;report:(s:string)=>void;theme:'light'|'dark';setTheme:(s:'light'|'dark')=>void}){
+ const motionPref=useMotionPreference();const limited=useReducedMotion();
  const [avatarOpen,setAvatarOpen]=useState(false);const [name,setName]=useState(snapshot.settings.name);const [auto,setAuto]=useState(snapshot.settings.autoReceive);const [max,setMax]=useState(String(snapshot.settings.maxReceiveBytes/1024**3));const [saved,setSaved]=useState(false);const refresh=useData(s=>s.refresh);
  const apply=async()=>{try{const settings:Settings={name:name.trim(),autoReceive:auto,maxReceiveBytes:Math.round(Number(max)*1024**3)};await call('save_settings',{settings});await refresh();setSaved(true);setTimeout(()=>setSaved(false),2000)}catch(e){report(String(e))}};
  const backup=async()=>{try{const parent=await open({directory:true,multiple:false});if(typeof parent!=='string')return;const path=await join(parent,`LanPeer-backup-${new Date().toISOString().replace(/[:.]/g,'-')}`);await call('export_backup',{path});report('历史数据库及受管附件已导出；不包含身份私钥。')}catch(e){report(String(e))}};
  return <><div className="page-heading"><div><h1>设置</h1><p>管理本机、外观及存储。</p></div></div>
  <div className="settings-card"><h2>我的设备</h2><div className="profile-avatar-setting"><Avatar id={snapshot.id} name={snapshot.settings.name} size={60}/><div><strong>本机头像</strong><p>原色图片 · 仅本机显示</p></div><button className="secondary" disabled={!snapshot.id} onClick={()=>setAvatarOpen(true)}>更换头像</button></div>{avatarOpen&&<AvatarEditor targetId={snapshot.id} name={snapshot.settings.name} own onClose={()=>setAvatarOpen(false)}/>}<label className="field">显示名称<input value={name} onChange={e=>setName(e.target.value)} maxLength={64}/></label><p className="muted">设备指纹由本机证书生成；更改名称不会改变身份。</p></div>
  <div className="settings-card"><h2>接收与存储</h2><label className="toggle-row"><div><strong>自动接收可信设备的文件</strong><p>关闭后，附件会等待你在传输中心批准。</p></div><input type="checkbox" role="switch" checked={auto} onChange={e=>setAuto(e.target.checked)}/></label><label className="field">单个接收文件最大大小（GB，二进制）<input type="number" min="0" max="128" step="0.5" value={max} onChange={e=>setMax(e.target.value)}/></label><div className="dialog-footer"><button className="primary" onClick={()=>void apply()} disabled={!native||!name.trim()||!Number.isFinite(Number(max))||Number(max)<0||Number(max)>128}>{saved?<Check size={17}/>:null}{saved?'已保存':'保存设置'}</button></div></div>
- <div className="settings-card"><h2>外观</h2><div className="theme-options"><button className={'theme-card '+(theme==='light'?'selected':'')} onClick={()=>setTheme('light')}><Sun size={22}/>浅色</button><button className={'theme-card '+(theme==='dark'?'selected':'')} onClick={()=>setTheme('dark')}><Moon size={22}/>深色</button></div></div>
+ <div className="settings-card"><h2>外观</h2><div className="theme-options"><button className={'theme-card '+(theme==='light'?'selected':'')} onClick={()=>setTheme('light')}><Sun size={22}/>浅色</button><button className={'theme-card '+(theme==='dark'?'selected':'')} onClick={()=>setTheme('dark')}><Moon size={22}/>深色</button></div><div className="motion-setting"><div className="motion-setting-title"><strong>界面动效</strong><span className="motion-state">{motionPref==='none'?'已关闭':limited?'自动简化':'已开启'}</span></div><p>自动跟随系统及设备表现，也可完全关闭过渡和装饰动画。</p><div className="motion-choice" role="group" aria-label="界面动效"><button type="button" aria-pressed={motionPref==='auto'} className={motionPref==='auto'?'selected':''} onClick={()=>setMotionPreference('auto')}><span>自动</span>{motionPref==='auto'&&<Check size={17}/>}</button><button type="button" aria-pressed={motionPref==='none'} className={motionPref==='none'?'selected':''} onClick={()=>setMotionPreference('none')}><span>无动画</span>{motionPref==='none'&&<Check size={17}/>}</button></div><p className="motion-hint">仅影响本机显示，消息和文件传输不受影响。</p></div></div>
  <div className="settings-card"><h2>数据</h2><div className="setting-action"><FolderDown size={23}/><div><strong>导出本地历史备份</strong><p>导出数据库和已保存的附件副本；不会导出私钥或外部路径引用的文件。恢复工具仍待验证。</p></div><button className="secondary" disabled={!native} onClick={()=>void backup()}>导出</button></div></div>
- <div className="about"><ShieldCheck size={20}/><span>LanPeer 0.3.1 · 开发预览<br/>仅局域网 P2P，无中心服务。Android 后台及实机兼容性待验证。</span></div></>
+ <div className="about"><ShieldCheck size={20}/><span>LanPeer 0.3.2 · 开发预览<br/>仅局域网 P2P，无中心服务。Android 后台及实机兼容性待验证。</span></div></>
 }
