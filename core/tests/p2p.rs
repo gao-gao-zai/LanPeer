@@ -186,7 +186,7 @@ async fn streaming_file_resume_approval_and_keep_copy() {
     b.decide_offer(&m, true).unwrap();
     eventually(|| {
         b.history(&ida, None, 20, "")
-            .is_ok_and(|ms| ms.iter().any(|x| x.message.id == m))
+            .is_ok_and(|ms| ms.iter().any(|x| x.message.id == m && x.local_file.is_some()))
     })
     .await;
     assert_eq!(fs::read(b.local_file(&m).unwrap()).unwrap(), data);
@@ -302,8 +302,8 @@ async fn folder_archive_clipboard_and_backup_without_private_key() {
         .unwrap();
     eventually(|| {
         b.history(&ida, None, 20, "").is_ok_and(|ms| {
-            ms.iter().any(|x| x.message.id == folder_id)
-                && ms.iter().any(|x| x.message.id == pasted_id)
+            ms.iter().any(|x| x.message.id == folder_id && x.local_file.is_some())
+                && ms.iter().any(|x| x.message.id == pasted_id && x.local_file.is_some())
         })
     })
     .await;
@@ -407,7 +407,7 @@ async fn stream_import_and_export_adapters_preserve_bytes() {
         .unwrap();
     eventually(|| {
         b.history(&ida, None, 20, "")
-            .is_ok_and(|m| m.iter().any(|x| x.message.id == id))
+            .is_ok_and(|m| m.iter().any(|x| x.message.id == id && x.local_file.is_some()))
     })
     .await;
     let to = br.path().join("export.dat");
@@ -450,7 +450,7 @@ async fn receiver_can_discard_an_abandoned_approved_offer_and_its_partial() {
         .send_reader(b.id(), "sample.dat".into(), &b"test"[..])
         .await
         .unwrap();
-    eventually(|| b.snapshot().unwrap().offers.iter().any(|o| o.id == id)).await;
+    eventually(|| b.snapshot().unwrap().offers.iter().any(|o| o.id == id && o.status=="pending")).await;
     a.control_transfer(&id, b.id(), "cancel").unwrap();
     b.decide_offer(&id, true).unwrap();
     let partial = br.path().join("partials").join(format!("{id}.part"));
@@ -459,7 +459,10 @@ async fn receiver_can_discard_an_abandoned_approved_offer_and_its_partial() {
     assert!(!partial.exists());
     assert!(b.snapshot().unwrap().offers.is_empty());
     assert!(b.decide_offer(&id, true).is_err());
-    assert!(b.history(a.id(), None, 10, "").unwrap().is_empty());
+    let rows=b.history(a.id(),None,10,"").unwrap();
+    assert_eq!(rows.len(),1);
+    assert_eq!(rows[0].transfers[0].status,"rejected");
+    assert!(rows[0].local_file.is_none() && b.local_file(&id).is_err());
     a.stop();
     b.stop();
 }
@@ -485,7 +488,7 @@ async fn rejected_group_attachment_requires_one_new_request_to_the_declining_pee
     fs::create_dir(&source).unwrap();
     fs::write(source.join("file.txt"), b"one version").unwrap();
     let old = a.send_file(&group, source, true).await.unwrap();
-    eventually(|| b.snapshot().unwrap().offers.iter().any(|o| o.id == old)).await;
+    eventually(|| b.snapshot().unwrap().offers.iter().any(|o| o.id == old && o.status=="pending")).await;
     b.decide_offer(&old, false).unwrap();
     eventually(|| {
         a.snapshot()
@@ -541,7 +544,13 @@ async fn rejected_group_attachment_requires_one_new_request_to_the_declining_pee
     let bytes = fs::read(c.local_file(&old).unwrap()).unwrap();
     assert_eq!(fs::read(b.local_file(&new_id).unwrap()).unwrap(), bytes);
     assert_eq!(c.history(&group, None, 10, "").unwrap().len(), 1);
-    assert_eq!(b.history(&group, None, 10, "").unwrap().len(), 1);
+    let accepted=b.history(&group,None,10,"").unwrap();
+    assert_eq!(accepted.len(),2);
+    assert_eq!(accepted[0].message.id,old);
+    assert_eq!(accepted[0].transfers[0].status,"rejected");
+    assert!(accepted[0].local_file.is_none());
+    assert_eq!(accepted[1].message.id,new_id);
+    assert!(accepted[1].local_file.is_some());
     assert!(a.snapshot().unwrap().outbox.is_empty());
     a.stop();
     b.stop();
@@ -561,7 +570,7 @@ async fn rejection_survives_restart_and_reissue_checks_the_original_bytes() {
     let path = ar.path().join("linked.txt");
     fs::write(&path, b"original").unwrap();
     let id = a.send_file(b.id(), path.clone(), false).await.unwrap();
-    eventually(|| b.snapshot().unwrap().offers.iter().any(|o| o.id == id)).await;
+    eventually(|| b.snapshot().unwrap().offers.iter().any(|o| o.id == id && o.status=="pending")).await;
     b.decide_offer(&id, false).unwrap();
     eventually(|| {
         a.snapshot()
@@ -584,7 +593,7 @@ async fn rejection_survives_restart_and_reissue_checks_the_original_bytes() {
     let new_id = a.resend_rejected(&id, b.id()).await.unwrap();
     assert_ne!(new_id, id);
     fs::remove_file(&path).unwrap();
-    eventually(|| b.snapshot().unwrap().offers.iter().any(|o| o.id == new_id)).await;
+    eventually(|| b.snapshot().unwrap().offers.iter().any(|o| o.id == new_id && o.status=="pending")).await;
     b.decide_offer(&new_id, true).unwrap();
     eventually(|| b.local_file(&new_id).is_ok()).await;
     assert_eq!(

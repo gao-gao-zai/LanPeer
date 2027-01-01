@@ -1,7 +1,9 @@
-import {useId,useState,useEffect,useLayoutEffect,useRef,useCallback,useSyncExternalStore,type ReactNode,type FormEvent,type ClipboardEvent} from 'react';
+import {useState,useEffect,useLayoutEffect,useRef,useCallback,useSyncExternalStore,type ReactNode,type FormEvent,type ClipboardEvent} from 'react';
 import {AnimatePresence,motion,useReducedMotion as useSystemReducedMotion} from 'motion/react';
 import {useBatch,takeFailed,submitBatch,type PendingAttachment} from './attachmentBatch';
-import {Resend,Abandon} from './TransferDecisions';
+import {Transfers,FileTransfer} from './TransferCards';
+import {usableAttachment,preparing} from './transferState';
+import {useTransferRefresh} from './useTransferRefresh';
 import {IconButton,Modal} from './Widgets';
 import {useQuickDrop,type Preview} from './QuickDrop';
 import {useMessageSelection,type MessageSelection} from './MessageSelection';
@@ -11,7 +13,7 @@ import {convertFileSrc} from '@tauri-apps/api/core';
 import {useWindowChrome} from './WindowChrome';
 import {join} from '@tauri-apps/api/path';
 import {open,save} from '@tauri-apps/plugin-dialog';
-import {MessageCircle,MonitorSmartphone,ArrowLeftRight,Settings as Cog,Search,Plus,Users,ShieldCheck,Link2,WifiOff,Paperclip,Folder,Send,MoreHorizontal,Download,ExternalLink,Trash2,CheckCheck,Clock,Pause,Play,X,Copy,FileText,ChevronDown,Minus,Square,ChevronLeft,AlertCircle,FolderDown,Image as ImageIcon,RefreshCw,ChevronRight,ArrowDown,LockKeyhole,MessageSquarePlus,UserRoundPlus,Monitor,Info,File,FolderOpen,ListChecks} from 'lucide-react';
+import {MessageCircle,MonitorSmartphone,ArrowLeftRight,Settings as Cog,Search,Plus,Users,ShieldCheck,Link2,WifiOff,Paperclip,Folder,Send,MoreHorizontal,Download,ExternalLink,Trash2,CheckCheck,Clock,X,Copy,FileText,ChevronDown,Minus,Square,ChevronLeft,AlertCircle,FolderDown,Image as ImageIcon,RefreshCw,ChevronRight,ArrowDown,LockKeyhole,MessageSquarePlus,UserRoundPlus,Monitor,Info,File,FolderOpen,ListChecks} from 'lucide-react';
 import {Avatar,AvatarEditor} from './Avatar';
 import {AppearanceSettings,getAppearance,inkSeed,useAppearance} from './Appearance';
 import {usePairingController,NearbyPairing,PairSessionBody,PairNotice,pairActive,displayDeviceName} from './Pairing';
@@ -438,7 +440,7 @@ function Empty({icon,heading,description,children}:{icon:ReactNode;heading:strin
 function useAction(){const [toast,setToast]=useState('');const [working,setWorking]=useState(false);const refresh=useData(s=>s.refresh);const run=useCallback(async<T,>(fn:()=>Promise<T>):Promise<T|undefined>=>{setWorking(true);try{const result=await fn();await refresh();return result}catch(e){setToast(String(e));return undefined}finally{setWorking(false)}},[refresh]);useEffect(()=>{if(toast){const timer=setTimeout(()=>setToast(''),6500);return()=>clearTimeout(timer)}},[toast]);return {toast,setToast,working,run}}
 function TitleBar({page,navigate,pending,report}:{page:Page;navigate:(p:Page)=>void;pending:number;report?:(message:string)=>void}){const chrome=useWindowChrome(report);return <header className="titlebar" onMouseDown={chrome.drag}><div className="brand"><BrandMark/><strong>LanPeer</strong></div><div className="title-drag"/><Nav page={page} navigate={navigate} pending={pending}/><div className="title-drag"/>{chrome.desktop&&<div className="window-controls"><IconButton title="最小化" onClick={chrome.minimize}><Minus size={17}/></IconButton><IconButton title="最大化 / 还原" onClick={()=>void chrome.toggleMaximize()}>{chrome.maximized?<Copy size={15}/>:<Square size={15}/>}</IconButton><IconButton title="关闭窗口" className="window-close" onClick={chrome.close}><X size={18}/></IconButton></div>}</header>}
 export function App(){
-  const snapshot=useData(s=>s.snapshot);const nearby=useData(s=>s.nearby);const error=useData(s=>s.error);const refresh=useData(s=>s.refresh);const refreshDevices=useData(s=>s.refreshDevices);
+  const snapshot=useData(s=>s.snapshot);const nearby=useData(s=>s.nearby);const error=useData(s=>s.error);const refreshDevices=useData(s=>s.refreshDevices);
   const [page,setPage]=useState<Page>('chats');const [selected,setSelected]=useState<string|null>(null);const [recentSelection,setRecentSelection]=useState<string|null>(null);const [listSearch,setListSearch]=useState('');const [filter,setFilter]=useState<'all'|'device'|'group'>('all');
   const [dialog,setDialog]=useState<'pair'|'legacy-pair'|'group'|'multi'|'new'|null>(null);
   const multiBack=useRef<(()=>void)|null>(null);
@@ -463,7 +465,8 @@ export function App(){
   const ensureHistoryEntry=()=>{if(!window.history.state?.lanpeerChat)window.history.pushState({lanpeerChat:true},'')};
   useEffect(()=>{const media=matchMedia('(max-width:699px)');const update=()=>{setCompactLayout(media.matches);if(media.matches&&selectedRef.current){cancelClose();ensureHistoryEntry();setChatOpen(true)}else if(!media.matches){cancelClose();setChatOpen(false)}};media.addEventListener('change',update);return()=>{media.removeEventListener('change',update);cancelClose()}},[]);
   useEffect(()=>{document.documentElement.dataset.motion=reduced?'limited':'full'},[reduced]);
-  useEffect(()=>{void refresh();void refreshDevices();const a=setInterval(()=>void refresh(),1000);const b=setInterval(()=>void refreshDevices(),4000);return()=>{clearInterval(a);clearInterval(b)}},[refresh,refreshDevices]);
+  useTransferRefresh();
+  useEffect(()=>{void refreshDevices();const timer=setInterval(()=>void refreshDevices(),4000);return()=>clearInterval(timer)},[refreshDevices]);
   // A newly paired peer is reachable from Devices even before its first message exists.
   const allChats=[...snapshot.conversations,...snapshot.peers.filter(p=>p.trusted&&!snapshot.conversations.some(c=>c.id===p.id)).map(p=>({id:p.id,title:p.name,group:false,last:'',updated:0}))];
   const quick=useQuickDrop(page==='chats',allChats,snapshot,action.setToast);
@@ -503,7 +506,10 @@ export function App(){
   },[dialog,pairedSession,snapshot.peers]);
   useEffect(()=>{const handler=(e:globalThis.KeyboardEvent)=>{if(pairDialogRef.current||document.querySelector('[role="dialog"]'))return;if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();setPage('chats');if(narrow()&&compactOpenRef.current)closeChat();requestAnimationFrame(()=>listInput.current?.focus())}else if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='n'){e.preventDefault();setDialog('new')} };window.addEventListener('keydown',handler);return()=>window.removeEventListener('keydown',handler)},[closeChat]);
   const chatList=allChats.filter(x=>(filter==='all'||(filter==='group')===x.group)&&(targetLabel(x,snapshot).toLowerCase().includes(listSearch.toLowerCase())||x.last.toLowerCase().includes(listSearch.toLowerCase())));
-  const pending=snapshot.offers.filter(o=>o.status==='pending').length+snapshot.outbox.filter(o=>['queued','sending','paused'].includes(o.status)).length;
+  const pending=snapshot.offers.filter(o=>o.transfer
+      ?['preparing','packing','waiting','approved','receiving','verifying','paused','interrupted'].includes(o.transfer.status)
+      :o.status==='pending').length+
+    snapshot.outbox.filter(o=>['queued','sending','paused'].includes(o.status)||o.transfer&&preparing(o.transfer)).length;
   const discovered=(id:string)=>nearby.some(d=>d.id===id);
   return <main className={'app-shell '+(native&&!android?'desktop-platform':'')}>
     <TitleBar page={page} navigate={navigate} pending={pending} report={action.setToast}/>
@@ -538,7 +544,7 @@ export function App(){
         </section>
       </>:<section className="content full-page"><div key={page} className="page-container">
         {page==='devices'&&<Devices snapshot={snapshot} onPair={showPair} onChat={choose} onSettings={()=>navigate('settings')} report={action.setToast}/>}
-        {page==='transfers'&&<Transfers snapshot={snapshot} report={action.setToast}/>}
+        {page==='transfers'&&<Transfers snapshot={snapshot} report={action.setToast} reduced={reduced}/>}
         {page==='settings'&&<SettingsPage snapshot={snapshot} report={action.setToast}/>}
       </div></section>}
     </div>
@@ -654,6 +660,7 @@ function Chat({active,conversation,snapshot,onBack,onMulti,report,preview,draggi
   const [remove,setRemove]=useState<MessageView|null>(null);const [deleteOwned,setDeleteOwned]=useState(false);const [details,setDetails]=useState(false);const [avatarEdit,setAvatarEdit]=useState(false);const scroll=useRef<HTMLDivElement>(null);const loadingRef=useRef(false);
   const attachedRef=useRef(false);const stickToBottom=useRef(true);const currentQuery=useRef(search);currentQuery.current=search;const refresh=useData(s=>s.refresh);
   const expanded=useRef(false),windowRows=useRef(rows),revision=useRef(0);
+  const historyEpoch=useData(s=>s.historyEpoch);
   const group=snapshot.groups.find(g=>g.id===conversation.id);
   const forget=(ids:Set<string>)=>{
     // A snapshot taken before a delete must not restore the removed rows.
@@ -700,7 +707,21 @@ function Chat({active,conversation,snapshot,onBack,onMulti,report,preview,draggi
             pages.push(page);
             if(page.length<100){setHasMore(false);first=0;break}
           }
-          windowRows.current=[...previous.filter(r=>r.rowId<first),...pages.reverse().flat()];
+          // An active file may have scrolled past the newest 100 messages.
+          // Refresh a bounded page when it leaves the queue; live counters
+          // themselves are always taken from the shared transfer index.
+          const index=useData.getState().transfers;
+          let older=previous.filter(r=>r.rowId<first);
+          const stale=older.find(r=>r.transfers?.some(t=>
+            !['sent','received','failed','cancelled','rejected','reissued'].includes(t.status)&&
+            !index.get(r.message.id)?.has(t.peerId)));
+          if(stale){
+            const updates=await read(stale.rowId+1);
+            if(!valid())return;
+            const byId=new Map(updates.map(r=>[r.message.id,r]));
+            older=older.map(r=>byId.get(r.message.id)??r);
+          }
+          windowRows.current=[...older,...pages.reverse().flat()];
         }
       }
       setRows(windowRows.current);
@@ -712,10 +733,9 @@ function Chat({active,conversation,snapshot,onBack,onMulti,report,preview,draggi
     windowRows.current=search.trim()?[]:historyCache.get(conversation.id)||[];
     setRows(windowRows.current);
     attachedRef.current=false;stickToBottom.current=true;
-    void history();
-    const t=setInterval(()=>void history(),1000);
-    return()=>{clearInterval(t);revision.current++;loadingRef.current=false};
-  },[conversation.id,search,history]);
+    return()=>{revision.current++;loadingRef.current=false};
+  },[conversation.id,search]);
+  useEffect(()=>{if(active&&!selection.enabled)void history()},[active,history,historyEpoch,selection.enabled]);
   const loadOlder=()=>history(true);
   const virtual=useVirtualizer({count:rows.length,getScrollElement:()=>scroll.current,estimateSize:()=>75,overscan:7,getItemKey:i=>rows[i]?.message.id??i});
   const timelineHeight=virtual.getTotalSize();
@@ -835,7 +855,7 @@ function Chat({active,conversation,snapshot,onBack,onMulti,report,preview,draggi
     <div className="message-area">
     <div className="message-scroll" ref={scroll} onScroll={onScroll}>
      {hasMore&&rows.length>=100&&<button className="load-more" onClick={()=>void loadOlder()}>加载较早消息 <ChevronDown size={14}/></button>}
-     {!rows.length?<Empty icon={<MessageCircle size={32} strokeWidth={1.5}/>} heading={search?'没有搜索结果':'开始聊天'} description={search?'换个关键词试试。':'发送消息或文件。对方暂时不可达时，消息会在本机等待送达。'}/>:<div className="virtual-messages" style={{height:timelineHeight}}>{virtual.getVirtualItems().map(v=>{const row=rows[v.index],prev=rows[v.index-1];const newDay=!prev||new Date(row.message.sentAt).toDateString()!==new Date(prev.message.sentAt).toDateString();const grouped=!!prev&&!newDay&&prev.outgoing===row.outgoing&&prev.message.sender===row.message.sender&&row.message.sentAt-prev.message.sentAt<120000;return <div key={v.key} data-index={v.index} ref={virtual.measureElement} className="virtual-row" style={{transform:`translateY(${v.start}px)`}}>{newDay&&<div className="day-divider"><span>{dayLabel(row.message.sentAt)}</span></div>}<MessageBubble selection={selection} row={row} fresh={row.message.id===freshMessage} snapshot={snapshot} grouped={grouped} groupChat={conversation.group} onRemove={()=>{setDeleteOwned(false);setRemove(row)}} report={report}/></div>})}</div>}
+     {!rows.length?<Empty icon={<MessageCircle size={32} strokeWidth={1.5}/>} heading={search?'没有搜索结果':'开始聊天'} description={search?'换个关键词试试。':'发送消息或文件。对方暂时不可达时，消息会在本机等待送达。'}/>:<div className="virtual-messages" style={{height:timelineHeight}}>{virtual.getVirtualItems().map(v=>{const row=rows[v.index],prev=rows[v.index-1];const newDay=!prev||new Date(row.message.sentAt).toDateString()!==new Date(prev.message.sentAt).toDateString();const grouped=!!prev&&!newDay&&prev.outgoing===row.outgoing&&prev.message.sender===row.message.sender&&row.message.sentAt-prev.message.sentAt<120000;return <div key={v.key} data-index={v.index} ref={virtual.measureElement} className="virtual-row" style={{transform:`translateY(${v.start}px)`}}>{newDay&&<div className="day-divider"><span>{dayLabel(row.message.sentAt)}</span></div>}<MessageBubble reduced={reduced} selection={selection} row={row} fresh={row.message.id===freshMessage} snapshot={snapshot} grouped={grouped} groupChat={conversation.group} onRemove={()=>{setDeleteOwned(false);setRemove(row)}} report={report}/></div>})}</div>}
     </div>
     <AnimatePresence>{!atBottom&&rows.length>0&&!search&&<motion.button type="button" className="jump-bottom" title="跳到最新消息" aria-label="跳到最新消息" onClick={jumpBottom} initial={{y:4,opacity:.85}} animate={{y:0,opacity:1}} exit={{y:4,opacity:0}} transition={reduced?{duration:0}:flow}><ArrowDown size={21}/></motion.button>}</AnimatePresence>
     {dragging&&<div className="drop-overlay"><div><FolderOpen size={34}/><strong>松开以预览</strong><span>确认后发送到 {title}</span></div></div>}
@@ -852,12 +872,13 @@ function Chat({active,conversation,snapshot,onBack,onMulti,report,preview,draggi
     {details&&<Modal title={title} description={conversation.group?'固定成员名单由群发起者签名，各设备独立保存聊天记录。':'设备只有在双方核对身份后才允许通信。'} onClose={()=>setDetails(false)}>{group?<div className="pick-list">{group.members.map(id=><div className="pick-row" key={id}><Avatar id={id} name={id===snapshot.id?snapshot.settings.name:snapshot.peers.find(p=>p.id===id)?.name||id.slice(0,8)} size={32}/><span>{id===snapshot.id?'本机':peerLabel(id,snapshot)} {id===group.owner?'（发起者）':''}</span></div>)}</div>:<code className="fingerprint">{conversation.id}</code>}<div className="dialog-footer"><button className="secondary" onClick={()=>{setDetails(false);setAvatarEdit(true)}}>自定义本地头像</button><button className="secondary" onClick={()=>setDetails(false)}>关闭</button></div></Modal>}
   </>
 }
-function MessageBubble({row,fresh,snapshot,grouped,groupChat,onRemove,report,selection}:{selection:MessageSelection;row:MessageView;fresh:boolean;snapshot:Snapshot;grouped:boolean;groupChat:boolean;onRemove:()=>void;report:(s:string)=>void}){
+function MessageBubble({row,fresh,snapshot,grouped,groupChat,onRemove,report,selection,reduced}:{reduced:boolean;selection:MessageSelection;row:MessageView;fresh:boolean;snapshot:Snapshot;grouped:boolean;groupChat:boolean;onRemove:()=>void;report:(s:string)=>void}){
   const m=row.message;const file=!!m.filename;const image=file&&/\.(png|jpe?g|webp|gif|bmp)$/i.test(m.filename);const video=file&&/\.(mp4|webm|mov)$/i.test(m.filename);
   const name=row.outgoing?snapshot.settings.name:peerLabel(m.sender,snapshot);
-  const queue=file?snapshot.outbox.filter(o=>o.messageId===m.id):[];const single=queue.length===1?queue[0]:undefined;const realPct=single&&single.total?Math.max(0,Math.min(100,Math.round(single.sent/single.total*100))):0;const refresh=useData(s=>s.refresh);const control=async(action:string)=>{if(!single)return;try{await call('transfer_control',{id:m.id,peer:single.peerId,action});await refresh()}catch(e){report(String(e))}};const [confirmOpen,setConfirmOpen]=useState(false);const [menu,setMenu]=useState(false);const risky=/\.(exe|msi|bat|cmd|ps1|vbs|js|jse|wsf|wsh|lnk|scr|com|reg|hta|url|apk|sh|desktop)$/i.test(m.filename);const openFile=()=>{if(risky){setConfirmOpen(true);return}void call('open_attachment',{id:m.id,allowRisky:false}).catch(e=>report(String(e)))};
+  const inProgress=file&&Boolean(row.transfers?.length);
+  const [confirmOpen,setConfirmOpen]=useState(false);const [menu,setMenu]=useState(false);const risky=/\.(exe|msi|bat|cmd|ps1|vbs|js|jse|wsf|wsh|lnk|scr|com|reg|hta|url|apk|sh|desktop)$/i.test(m.filename);const openFile=()=>{if(risky){setConfirmOpen(true);return}void call('open_attachment',{id:m.id,allowRisky:false}).catch(e=>report(String(e)))};
   const dragStart=useRef<{x:number;y:number;pointerId:number}|null>(null);const draggedAt=useRef(0);
-  const fileLocal=Boolean(row.localFile);
+  const fileLocal=usableAttachment(row);
   const desktopExport=windowsDesktop&&fileLocal&&!selection.enabled;
   const dragFile=(e:React.PointerEvent<HTMLElement>)=>{if(!desktopExport||e.button!==0||e.ctrlKey||e.metaKey||e.target instanceof Element&&e.target.closest('button,video,a'))return;dragStart.current={x:e.clientX,y:e.clientY,pointerId:e.pointerId};};
   const dragMove=(e:React.PointerEvent<HTMLElement>)=>{const start=dragStart.current;if(!start||start.pointerId!==e.pointerId)return;if(!(e.buttons&1)){dragStart.current=null;return}if(Math.hypot(e.clientX-start.x,e.clientY-start.y)<6)return;dragStart.current=null;draggedAt.current=performance.now();e.preventDefault();void call<string>('drag_attachment',{id:m.id}).catch(e=>report('系统拖放失败：'+String(e)))};
@@ -865,11 +886,12 @@ function MessageBubble({row,fresh,snapshot,grouped,groupChat,onRemove,report,sel
   const revealFile=()=>{setMenu(false);void call('reveal_attachment',{id:m.id}).catch(e=>report(String(e)))};
   const saveFile=async()=>{try{const path=await save({defaultPath:m.filename});if(path)await call('save_attachment',{id:m.id,path})}catch(e){report(String(e))}};
   return <div {...selection.rowProps(row)} className={'message-row '+(row.outgoing?'out':'in')+(grouped?' grouped':'')}>
-    {selection.marker(row)}{!row.outgoing&&<span className={'message-avatar '+(grouped?'invisible':'')}><Avatar id={m.sender} name={name} size={36}/></span>}<div className="message-body" inert={selection.enabled}>{groupChat&&!row.outgoing&&!grouped&&<div className="message-meta"><span>{name}</span></div>}<div data-message-id={m.id} className={'bubble '+(file?'file-bubble':'')+(fresh?' fresh-bubble':'')}><InkOutline kind={file?'file':row.outgoing?'out':'bubble'} seedKey={m.id}/>
-    {file?<>{row.owned&&row.localFile&&image&&<img className={`media-preview${desktopExport?' native-file-drag':''}`} draggable={false} loading="lazy" src={convertFileSrc(row.localFile)} alt={m.filename} onPointerDown={dragFile} onPointerMove={dragMove} onPointerUp={()=>dragStart.current=null} onPointerCancel={()=>dragStart.current=null} onPointerLeave={()=>dragStart.current=null} onDragStart={e=>e.preventDefault()} onClick={()=>{if(performance.now()-draggedAt.current>500||draggedAt.current===0)openFile()}}/>}
-    {row.owned&&row.localFile&&video&&<video className="media-preview" preload="metadata" controls src={convertFileSrc(row.localFile)}/>}
-    <div className={`file-card${desktopExport?' native-file-drag':''}`} title={desktopExport?'按住文件卡片拖到资源管理器或其他支持的应用':undefined} onPointerDown={dragFile} onPointerMove={dragMove} onPointerUp={()=>dragStart.current=null} onPointerCancel={()=>dragStart.current=null} onPointerLeave={()=>dragStart.current=null} onDragStart={e=>e.preventDefault()}><span className="file-icon">{m.folderArchive?<Folder size={24}/>:image?<ImageIcon size={22}/>:<FileText size={23}/>}</span><div><strong title={m.filename}>{m.filename}</strong><small>{formatBytes(m.fileSize)} · {m.folderArchive?'文件夹归档':'原文件'}</small></div><IconButton title="打开本地文件" disabled={!fileLocal} onClick={openFile}><ExternalLink size={16}/></IconButton><IconButton title="另存为" disabled={!fileLocal} onClick={()=>void saveFile()}><Download size={17}/></IconButton></div>{single&&<div className="inline-transfer"><div className="transfer-indicator"><ProgressRing value={realPct} paused={single.status==='paused'}/><span>{single.status==='sending'?'正在发送':single.status==='paused'?'已暂停':single.status==='queued'?'等待连接':single.status==='rejected'?'对方拒绝':single.status==='cancelled'?'已取消':'未送达'}</span>{['queued','sending'].includes(single.status)?<IconButton title="暂停发送" onClick={()=>void control('pause')}><Pause size={18}/></IconButton>:single.status==='rejected'?<Resend task={single} recipient={peerLabel(single.peerId,snapshot)} report={report}/>:['paused','cancelled'].includes(single.status)?<IconButton title="重新尝试发送" onClick={()=>void control('resume')}><Play size={18}/></IconButton>:null}</div><ProgressLine value={realPct} paused={single.status==='paused'}/><small>{formatBytes(single.sent)} / {formatBytes(single.total)} · 写入连接</small></div>}{queue.length>1&&<div className="inline-transfer">多设备传输 · {queue.length} 项未送达，请在传输页管理</div>}</>:<p>{m.text}</p>}
-    </div><div className="bubble-footer"><span>{time(m.sentAt)}</span>{row.outgoing&&(row.delivered===row.recipients&&row.delivered>0?<CheckCheck size={14}/>:row.rejected||row.cancelled?<AlertCircle size={13}/>:row.reissued?<RefreshCw size={13}/>:<Clock size={13}/>)}<span className="delivery-status">{messageStatus(row)}</span><IconButton title="消息操作" onClick={()=>setMenu(true)}><MoreHorizontal size={17}/></IconButton></div></div>{menu&&<Modal title="消息操作" description={file?m.filename:'仅操作本机聊天记录。'} onClose={()=>setMenu(false)}><div className="action-list"><button onClick={()=>{setMenu(false);selection.begin(row)}}><span className="action-icon"><ListChecks size={20}/></span><span>多选</span></button>{desktopExport&&<><button onClick={copyFile}><span className="action-icon"><Copy size={20}/></span><span>复制文件到剪贴板</span></button><button onClick={revealFile}><span className="action-icon"><FolderOpen size={20}/></span><span>打开文件位置</span></button></>}{!file&&<button onClick={()=>{void navigator.clipboard.writeText(m.text).then(()=>report('已复制')).catch(()=>report('无法访问剪贴板'));setMenu(false)}}><span className="action-icon"><Copy size={20}/></span><span>复制文本</span></button>}<button className="destructive-action" onClick={()=>{setMenu(false);onRemove()}}><span className="action-icon"><Trash2 size={20}/></span><span>删除本地消息</span></button></div></Modal>}{confirmOpen&&<Modal title="打开潜在可执行文件" description="这个文件可能执行代码或启动安装器。仅在你信任来源且确认文件安全时继续；接收并不代表安全。" onClose={()=>setConfirmOpen(false)}><div className="dialog-footer"><button className="secondary" onClick={()=>setConfirmOpen(false)}>取消</button><button className="danger" onClick={()=>{setConfirmOpen(false);void call('open_attachment',{id:m.id,allowRisky:true}).catch(e=>report(String(e)))}}>仍然打开</button></div></Modal>}</div>
+    {selection.marker(row)}{!row.outgoing&&<span className={'message-avatar '+(grouped?'invisible':'')}><Avatar id={m.sender} name={name} size={36}/></span>}<div className={'message-body'+(file?' file-message':'')} inert={selection.enabled}>{groupChat&&!row.outgoing&&!grouped&&<div className="message-meta"><span>{name}</span></div>}<div data-message-id={m.id} className={'bubble '+(file?'file-bubble':'')+(fresh?' fresh-bubble':'')}><InkOutline kind={file?'file':row.outgoing?'out':'bubble'} seedKey={m.id}/>
+    {file?<>{fileLocal&&row.owned&&row.localFile&&image&&<img className={`media-preview${desktopExport?' native-file-drag':''}`} draggable={false} loading="lazy" src={convertFileSrc(row.localFile)} alt={m.filename} onPointerDown={dragFile} onPointerMove={dragMove} onPointerUp={()=>dragStart.current=null} onPointerCancel={()=>dragStart.current=null} onPointerLeave={()=>dragStart.current=null} onDragStart={e=>e.preventDefault()} onClick={()=>{if(performance.now()-draggedAt.current>500||draggedAt.current===0)openFile()}}/>}
+    {fileLocal&&row.owned&&row.localFile&&video&&<video className="media-preview" preload="metadata" controls src={convertFileSrc(row.localFile)}/>}
+    <div className={`file-card${desktopExport?' native-file-drag':''}`} title={desktopExport?'按住文件卡片拖到资源管理器或其他支持的应用':undefined} onPointerDown={dragFile} onPointerMove={dragMove} onPointerUp={()=>dragStart.current=null} onPointerCancel={()=>dragStart.current=null} onPointerLeave={()=>dragStart.current=null} onDragStart={e=>e.preventDefault()}><span className="file-icon">{m.folderArchive?<Folder size={24}/>:image?<ImageIcon size={22}/>:<FileText size={23}/>}</span><div><strong title={m.filename}>{m.filename}</strong><small>{!m.fileSize&&row.transfers?.some(preparing)?'大小待确定':formatBytes(m.fileSize)} · {m.folderArchive?'文件夹归档':'原文件'}</small></div><IconButton title="打开本地文件" disabled={!fileLocal} onClick={openFile}><ExternalLink size={16}/></IconButton><IconButton title="另存为" disabled={!fileLocal} onClick={()=>void saveFile()}><Download size={17}/></IconButton></div>
+    <FileTransfer row={row} snapshot={snapshot} reduced={reduced} report={report}/></>:<p>{m.text}</p>}
+    </div><div className="bubble-footer"><span>{time(m.sentAt)}</span>{!inProgress&&row.outgoing&&(row.delivered===row.recipients&&row.delivered>0?<CheckCheck size={14}/>:row.rejected||row.cancelled?<AlertCircle size={13}/>:row.reissued?<RefreshCw size={13}/>:<Clock size={13}/>)}<span className="delivery-status">{!inProgress&&messageStatus(row)}</span><IconButton title="消息操作" onClick={()=>setMenu(true)}><MoreHorizontal size={17}/></IconButton></div></div>{menu&&<Modal title="消息操作" description={file?m.filename:'仅操作本机聊天记录。'} onClose={()=>setMenu(false)}><div className="action-list"><button onClick={()=>{setMenu(false);selection.begin(row)}}><span className="action-icon"><ListChecks size={20}/></span><span>多选</span></button>{desktopExport&&<><button onClick={copyFile}><span className="action-icon"><Copy size={20}/></span><span>复制文件到剪贴板</span></button><button onClick={revealFile}><span className="action-icon"><FolderOpen size={20}/></span><span>打开文件位置</span></button></>}{!file&&<button onClick={()=>{void navigator.clipboard.writeText(m.text).then(()=>report('已复制')).catch(()=>report('无法访问剪贴板'));setMenu(false)}}><span className="action-icon"><Copy size={20}/></span><span>复制文本</span></button>}<button className="destructive-action" onClick={()=>{setMenu(false);onRemove()}}><span className="action-icon"><Trash2 size={20}/></span><span>删除本地消息</span></button></div></Modal>}{confirmOpen&&<Modal title="打开潜在可执行文件" description="这个文件可能执行代码或启动安装器。仅在你信任来源且确认文件安全时继续；接收并不代表安全。" onClose={()=>setConfirmOpen(false)}><div className="dialog-footer"><button className="secondary" onClick={()=>setConfirmOpen(false)}>取消</button><button className="danger" onClick={()=>{setConfirmOpen(false);void call('open_attachment',{id:m.id,allowRisky:true}).catch(e=>report(String(e)))}}>仍然打开</button></div></Modal>}</div>
 }
 function Devices({snapshot,onPair,onChat,onSettings,report}:{snapshot:Snapshot;onPair:(device?:Discovery)=>void;onChat:(id:string)=>void;onSettings:()=>void;report:(s:string)=>void}){
   const nearby=useData(s=>s.nearby);const warning=useData(s=>s.discoveryError);const refreshDevices=useData(s=>s.refreshDevices);const refresh=useData(s=>s.refresh);
@@ -896,62 +918,6 @@ function Devices({snapshot,onPair,onChat,onSettings,report}:{snapshot:Snapshot;o
     {edit&&<Modal title={"更新设备地址 · "+peerLabel(edit.id,snapshot)} description="保存新地址不会改变已信任的证书指纹。支持私有地址及 CGNAT 虚拟局域网。" onClose={()=>setEdit(null)}><label className="field">IP<input value={edit.ip} onChange={e=>setEdit({...edit,ip:e.target.value})}/></label><label className="field">端口<input type="number" min="1" max="65535" value={edit.port} onChange={e=>setEdit({...edit,port:e.target.value})}/></label><div className="dialog-footer"><button className="secondary" onClick={()=>setEdit(null)}>取消</button><button className="primary" onClick={async()=>{try{await call('update_peer_ip',{id:edit.id,ip:edit.ip,port:Number(edit.port)});await refresh();setEdit(null)}catch(e){report(String(e))}}}>保存</button></div></Modal>}
   </>
 }
-function ProgressLine({value,paused=false}:{value:number;paused?:boolean}){
- const reduced=useReducedMotion(), ink=useRef<SVGPathElement>(null), nib=useRef<SVGCircleElement>(null);
- const clip=useRef<SVGRectElement>(null),clipId='progress-'+useId().replace(/[^a-z0-9_-]/gi,'');
- const p=Math.max(0,Math.min(100,Number.isFinite(value)?value:0));
- const live=useRef(p/100), raf=useRef(0);
- const d=useAppearance().style==='rounded'?"M3 7 H197":"M3 10 C36 10 53 5 76 7 S111 9 134 7 S167 8 197 3";
- useLayoutEffect(()=>{
-   const line=ink.current,point=nib.current;if(!line||!point)return;
-   const from=live.current,to=p/100;const start=performance.now(),len=line.getTotalLength();
-   const draw=(n:number)=>{
-     const pos=line.getPointAtLength(len*n);
-     // A non-scaling stroke uses viewport distances. Clip in SVG coordinates instead.
-     clip.current?.setAttribute('width',String(n>=1?200:pos.x));
-     line.style.opacity=n>0?'':'0';
-     point.setAttribute('cx',String(pos.x));
-     point.setAttribute('cy',String(pos.y));
-     point.style.opacity=n>0&&n<1?'':'0';
-     live.current=n;
-   };
-   if(reduced||paused||Math.abs(from-to)<.0001){draw(to);return}
-   draw(from);const tick=(t:number)=>{const f=Math.max(0,Math.min(1,(t-start)/170));const smooth=1-Math.pow(1-f,2);draw(from+(to-from)*smooth);if(f<1)raf.current=requestAnimationFrame(tick)};
-   raf.current=requestAnimationFrame(tick);return()=>cancelAnimationFrame(raf.current);
- },[p,reduced,paused,d]);
- return <svg className={'sketch-progress traced-progress'+(paused?' paused':'')} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(p)} viewBox="0 0 200 14" preserveAspectRatio="none"><path d={d} className="progress-track-line" fill="none" vectorEffect="non-scaling-stroke"/><defs><clipPath id={clipId}><rect ref={clip} x="0" y="0" width="0" height="14"/></clipPath></defs><path ref={ink} d={d} clipPath={'url(#'+clipId+')'} className="progress-ink" fill="none" vectorEffect="non-scaling-stroke"/><circle ref={nib} r="2.25" fill="var(--accent)" stroke="var(--paper)" strokeWidth=".6" vectorEffect="non-scaling-stroke"/></svg>
-}
-function ProgressRing({value,paused=false}:{value:number;paused?:boolean}){const reduced=useReducedMotion();const p=Math.max(0,Math.min(100,Number.isFinite(value)?value:0));return <span className="sketch-ring"><svg viewBox="0 0 56 56" aria-hidden="true"><circle cx="28" cy="28" r="24" fill="none" className="progress-track-line"/><motion.circle cx="28" cy="28" r="24" transform="rotate(-90 28 28)" fill="none" className="progress-ink" initial={false} animate={{pathLength:p/100}} transition={{duration:reduced||paused?0:.19,ease:'easeOut'}}/></svg><strong>{Math.round(p)}%</strong></span>}
-function useRates(snapshot:Snapshot){
- const previous=useRef(new Map<string,{bytes:number;at:number;rate:number}>());
- const [rates,setRates]=useState<Record<string,number>>({});
- useEffect(()=>{
-   const now=performance.now();const result:Record<string,number>={};const next=new Map<string,{bytes:number;at:number;rate:number}>();
-   const sample=(key:string,bytes:number,active:boolean)=>{const old=previous.current.get(key);let rate=0;if(active&&old&&bytes>old.bytes&&now>old.at){const fresh=(bytes-old.bytes)*1000/(now-old.at);rate=old.rate?old.rate*.4+fresh*.6:fresh;}if(rate>0)result[key]=rate;next.set(key,{bytes,at:now,rate})};
-   for(const o of snapshot.offers)sample("in:"+o.id,o.received,o.status==="approved");
-   for(const o of snapshot.outbox)sample("out:"+o.messageId+o.peerId,o.sent,o.status==="sending");
-   previous.current=next;setRates(result);
- },[snapshot]);
- return rates;
-}
-function rateLabel(rate:number|undefined,total:number,done:number){
- if(!rate||total<=done)return '';
- const seconds=Math.ceil((total-done)/rate);
- return ` · ${formatBytes(rate)}/s · 约 ${seconds>=60?Math.ceil(seconds/60)+' 分钟':seconds+' 秒'}`;
-}
-function Transfers({snapshot,report}:{snapshot:Snapshot;report:(s:string)=>void}){
- const rates=useRates(snapshot);const refresh=useData(s=>s.refresh);const control=async(id:string,peer:string,action:string)=>{try{await call('transfer_control',{id,peer,action});await refresh()}catch(e){report(String(e))}};
- const decide=async(id:string,approve:boolean)=>{try{await call('decide_offer',{id,approve});await refresh()}catch(e){report(String(e))}};
- const name=(id:string)=>peerLabel(id,snapshot);
- return <><div className="page-heading"><div><h1>传输</h1><p>查看待接收文件与发送进度。</p></div><button className="secondary" onClick={()=>void refresh()}><RefreshCw size={16}/>刷新</button></div>
- <div className="section-row"><h2>接收队列 <span className="count">{snapshot.offers.length}</span></h2></div>
- {snapshot.offers.map(o=><article className="transfer-card" key={o.id}><div className="transfer-top"><span className="file-icon"><Download size={20}/></span><div><strong>{o.name}</strong><small>来自 {name(o.sender)} · {formatBytes(o.size)}</small></div><span className="pill">{o.status==='pending'?'等待批准':'等待/正在接收'}</span></div><ProgressLine value={o.size?o.received/o.size*100:0}/><div className="transfer-bottom"><span>{formatBytes(o.received)} / {formatBytes(o.size)}{rateLabel(rates['in:'+o.id],o.size,o.received)}</span>{o.status==='approved'&&<Abandon offer={o} sender={name(o.sender)} decide={decide}/>}{o.status==='pending'&&<div><button className="secondary" onClick={()=>void decide(o.id,false)}>拒绝</button><button className="primary compact" onClick={()=>void decide(o.id,true)}>接收</button></div>}</div></article>)}
- {!snapshot.offers.length&&<div className="quiet-empty">没有待接收附件。</div>}
- <div className="section-row"><h2>发送队列 <span className="count">{snapshot.outbox.length}</span></h2></div>
- {snapshot.outbox.map(o=><article className="transfer-card" key={o.messageId+o.peerId}><div className="transfer-top"><span className="file-icon"><Send size={20}/></span><div><strong>{o.name||'消息'} → {name(o.peerId)}</strong><small>{formatBytes(o.sent)}{o.total?(' / '+formatBytes(o.total)):''} 已写入连接{rateLabel(rates['out:'+o.messageId+o.peerId],o.total,o.sent)}</small></div><span className="pill">{({queued:'排队中',sending:'发送中',paused:'已暂停',rejected:'对方拒绝',cancelled:'已取消'} as Record<string,string>)[o.status]||o.status}</span></div>{o.total>0&&<ProgressLine value={o.sent/o.total*100} paused={o.status==='paused'}/>}{o.error&&<p className="muted">{o.error}</p>}<div className="transfer-bottom"><span>未确认前不视为送达</span><div>{['queued','sending'].includes(o.status)&&<IconButton title="暂停" onClick={()=>void control(o.messageId,o.peerId,'pause')}><Pause size={18}/></IconButton>}</div><div>{o.status==='rejected'&&o.name?<Resend task={o} recipient={name(o.peerId)} report={report}/>:['paused','queued','cancelled'].includes(o.status)&&<IconButton title="重新尝试" onClick={()=>void control(o.messageId,o.peerId,'resume')}><Play size={18}/></IconButton>}</div>{['queued','paused','sending'].includes(o.status)&&<IconButton title="取消" onClick={()=>void control(o.messageId,o.peerId,'cancel')}><X size={18}/></IconButton>}</div></article>)}
- {!snapshot.outbox.length&&<div className="quiet-empty"><CheckCheck size={18}/>没有待发送任务。</div>}
- </>
-}
 function SettingsPage({snapshot,report}:{snapshot:Snapshot;report:(s:string)=>void}){
  const motionPref=useMotionPreference();const limited=useReducedMotion();
  const [avatarOpen,setAvatarOpen]=useState(false);const [name,setName]=useState(snapshot.settings.name);const [auto,setAuto]=useState(snapshot.settings.autoReceive);const [max,setMax]=useState(String(snapshot.settings.maxReceiveBytes/1024**3));const [saving,setSaving]=useState<'name'|'transfer'|null>(null);const refresh=useData(s=>s.refresh);
@@ -977,5 +943,5 @@ function SettingsPage({snapshot,report}:{snapshot:Snapshot;report:(s:string)=>vo
  <section className="settings-card"><div className="settings-section-heading"><h2>接收与存储</h2><span>实际传输策略</span></div><label className="toggle-row"><div><strong>自动接收可信设备的文件</strong><p>关闭后，未超限的附件将在传输中心等待批准；不会影响文本消息接收。</p></div><input type="checkbox" role="switch" checked={auto} onChange={e=>{editedTransfer.current=true;setAuto(e.target.checked)}}/></label><label className="field">单个接收文件最大大小（GiB）<input type="number" inputMode="decimal" min="0" max="128" step="0.5" value={max} onChange={e=>{editedTransfer.current=true;setMax(e.target.value)}}/></label><p className="settings-help">1 GiB = 1024 MiB，范围 0–128；超过上限的附件不会接收。设为 0 时只允许空文件。</p><div className="settings-inline-actions"><button className="primary" disabled={!native||!snapshot.id||!validMax||saving!==null} onClick={()=>void apply('transfer')}>{saving==='transfer'?'正在保存…':'保存传输设置'}</button></div></section>
  <section className="settings-card"><div className="settings-section-heading"><h2>连接</h2><span>只读状态</span></div><dl className="settings-facts"><dt>连接方式</dt><dd>局域网直连</dd><dt>本机服务端口</dt><dd>{snapshot.id?snapshot.port:'未连接'}</dd><dt>已信任设备</dt><dd>{snapshot.peers.filter(p=>p.trusted).length} 台</dd><dt>中心服务器</dt><dd>无需服务器</dd></dl><p className="settings-help">请在设备页面连接另一台设备。Android 后台、系统通知与开机启动尚未完整验证，因此此处不提供无效开关。</p></section>
  <section className="settings-card"><div className="settings-section-heading"><h2>本地数据</h2><span>离线保留</span></div><div className="setting-action"><FolderDown size={23}/><div><strong>导出本地历史备份</strong><p>导出数据库和已保存的附件副本；不会导出私钥或外部路径引用的文件。恢复工具仍待验证。</p></div><button className="secondary" disabled={!native||android} onClick={()=>void backup()}>导出</button></div>{android&&<p className="settings-help">Android 文档目录备份适配尚未完成；可使用桌面导出功能。</p>}</section>
- <div className="about"><ShieldCheck size={20}/><span>LanPeer 0.3.6 · 开发预览<br/>仅局域网 P2P，无中心服务。</span></div></>
+ <div className="about"><ShieldCheck size={20}/><span>LanPeer 0.3.7 · 开发预览<br/>仅局域网 P2P，无中心服务。</span></div></>
 }

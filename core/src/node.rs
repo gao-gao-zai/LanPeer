@@ -11,8 +11,8 @@ use crate::{
     identity::{
         fingerprint, local_ip, parse_address, parse_pair_code, valid_name, verify_group, Identity,
     },
-    protocol::{self as p, envelope::Payload, Ack, Delivery, FileChunk, GroupManifest, Message},
     pairing::{self, PairSession, PairingBook},
+    protocol::{self as p, envelope::Payload, Ack, Delivery, FileChunk, GroupManifest, Message},
     store::{self, MessageView, Peer, Queued, Settings, Snapshot, Store, Targets},
 };
 use std::{
@@ -81,12 +81,93 @@ struct Inner {
     discovered: Mutex<HashMap<String, (Discovery, Instant)>>,
     mdns: Mutex<HashMap<String, Discovery>>,
     receiving: Mutex<HashSet<String>>,
+    notice_slots: Arc<Semaphore>,
+    outbound_ready: tokio::sync::Notify,
     stop: watch::Sender<bool>,
     discovery_error: Mutex<Option<String>>,
     pairing: PairingBook,
     runtime: tokio::runtime::Handle,
 }
+/// Keep a stable row ID through hashing, zipping, Android document import
+/// and the eventual durable queue transaction. Dropping a pending operation
+/// never leaves a message looking as if it was sent.
+struct Preparation {
+    node: Node,
+    draft: Message,
+    group: Option<GroupManifest>,
+    peers: Vec<String>,
+    speculative: bool,
+    committed: bool,
+}
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Ok(db) = self.node.store() {
+            let _ = db.preparation_failed(&self.draft.id, self.speculative);
+        }
+        if !self.speculative {
+            self.node.notify_transfer(
+                self.draft.clone(),
+                self.group.clone(),
+                self.peers.clone(),
+                "failed",
+            );
+        }
+    }
+}
 impl Node {
+    pub fn transfer_events(&self) -> watch::Receiver<u64> {
+        self.inner.store.lock().unwrap().events()
+    }
+    fn preparing(
+        &self,
+        chat: &str,
+        id: &str,
+        name: &str,
+        size: u64,
+        archive: bool,
+        original: bool,
+        only: Option<&str>,
+    ) -> Result<Preparation> {
+        ensure!(size <= p::MAX_FILE, "file exceeds hard file limit");
+        let (group, mut peers) = self.recipients(chat)?;
+        if let Some(peer) = only {
+            peers.retain(|p| p == peer);
+            ensure!(peers.len() == 1, "recipient unavailable");
+        }
+        let draft = Message {
+            id: id.to_owned(),
+            sender: self.id().into(),
+            group_id: group.as_ref().map(|g| g.id.clone()).unwrap_or_default(),
+            sent_at: store::now(),
+            text: String::new(),
+            filename: name.to_owned(),
+            file_size: size,
+            file_hash: String::new(),
+            folder_archive: archive,
+        };
+        let phase = if archive && !original {
+            "packing"
+        } else {
+            "preparing"
+        };
+        self.store()?.start_file(&draft, chat, &peers, phase)?;
+        // A rejected-message reissue must win the atomic claim first. A
+        // forwarded external path must still match its original hash.
+        if !original {
+            self.notify_transfer(draft.clone(), group.clone(), peers.clone(), phase);
+        }
+        Ok(Preparation {
+            node: self.clone(),
+            draft,
+            group,
+            peers,
+            speculative: original,
+            committed: false,
+        })
+    }
     pub async fn start(root: impl AsRef<Path>, config: Config) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
@@ -113,6 +194,8 @@ impl Node {
                 discovered: Mutex::new(HashMap::new()),
                 mdns: Mutex::new(HashMap::new()),
                 receiving: Mutex::new(HashSet::new()),
+                notice_slots: Arc::new(Semaphore::new(4)),
+                outbound_ready: tokio::sync::Notify::new(),
                 stop,
                 discovery_error: Mutex::new(None),
                 pairing: PairingBook::default(),
@@ -123,12 +206,14 @@ impl Node {
         tokio::spawn(async move {
             server.serve(listener).await;
         });
-        // One durable worker preserves chronological order; parallel workers can be added
-        // after per-peer strict sequencing and throughput acceptance are defined.
-        let sender = node.clone();
-        tokio::spawn(async move {
-            sender.run_outbox().await;
-        });
+        // A slow group member must not delay the first offer to everyone
+        // else. next() claims one active transfer per peer under the store lock.
+        for _ in 0..3 {
+            let sender = node.clone();
+            tokio::spawn(async move {
+                sender.run_outbox().await;
+            });
+        }
         if config.discovery {
             match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT)).await {
                 Ok(sock) => {
@@ -212,16 +297,28 @@ impl Node {
     /// Begin a fresh, user-initiated pairing session. Discovery IDs are hints;
     /// the exact certificate and TLS exporter are verified before SAS display.
     /// An empty expected ID is allowed only for the advanced numeric-IP path.
-    pub fn start_pairing(&self, expected_id: &str, address: &str, port: u16) -> Result<PairSession> {
-        ensure!(expected_id.is_empty() || p::valid_id(expected_id), "设备 ID 无效");
+    pub fn start_pairing(
+        &self,
+        expected_id: &str,
+        address: &str,
+        port: u16,
+    ) -> Result<PairSession> {
+        ensure!(
+            expected_id.is_empty() || p::valid_id(expected_id),
+            "设备 ID 无效"
+        );
         ensure!(expected_id != self.id(), "不能连接到本机");
         ensure!(!*self.inner.stop.borrow(), "本机服务已停止");
         let source = parse_address(address, port).context("请输入有效的局域网地址和端口")?;
-        let (session, decisions) = self.inner.pairing.begin(expected_id.to_owned(), source, false)?;
+        let (session, decisions) =
+            self.inner
+                .pairing
+                .begin(expected_id.to_owned(), source, false)?;
         let task_session = session.clone();
         let node = self.clone();
         self.inner.runtime.spawn(async move {
-            node.run_pairing(task_session, decisions, None, source).await;
+            node.run_pairing(task_session, decisions, None, source)
+                .await;
         });
         Ok(session)
     }
@@ -233,22 +330,40 @@ impl Node {
     }
     async fn accept_pairing(&self, stream: TcpStream, source: SocketAddr) -> Result<()> {
         let (session, decisions) = self.inner.pairing.begin(String::new(), source, true)?;
-        self.run_pairing(session, decisions, Some(stream), source).await;
+        self.run_pairing(session, decisions, Some(stream), source)
+            .await;
         Ok(())
     }
-    async fn run_pairing(&self, session: PairSession, decisions: watch::Receiver<Option<bool>>, inbound: Option<TcpStream>, source: SocketAddr) {
+    async fn run_pairing(
+        &self,
+        session: PairSession,
+        decisions: watch::Receiver<Option<bool>>,
+        inbound: Option<TcpStream>,
+        source: SocketAddr,
+    ) {
         let id = session.id.clone();
         let mut stop = self.inner.stop.subscribe();
         let flow = async {
             let mut early_decision = decisions.clone();
-            if *early_decision.borrow() == Some(false) { return Ok::<bool, anyhow::Error>(false); }
+            if *early_decision.borrow() == Some(false) {
+                return Ok::<bool, anyhow::Error>(false);
+            }
             let card = self.pair_code()?;
             let prepare = async {
                 if let Some(stream) = inbound {
                     pairing::prepare_server(stream, &self.inner.identity, &card, source).await
                 } else {
-                    let stream = TcpStream::connect(source).await.context("无法连接对方，请确认对方 LanPeer 正在运行且处于同一局域网")?;
-                    pairing::prepare_client(stream, &self.inner.identity, &card, source, &session.peer_id).await
+                    let stream = TcpStream::connect(source)
+                        .await
+                        .context("无法连接对方，请确认对方 LanPeer 正在运行且处于同一局域网")?;
+                    pairing::prepare_client(
+                        stream,
+                        &self.inner.identity,
+                        &card,
+                        source,
+                        &session.peer_id,
+                    )
+                    .await
                 }
             };
             let (mut stream, remote, code) = tokio::select! {
@@ -256,18 +371,26 @@ impl Node {
                 _ = early_decision.changed() => return Ok(false),
             };
             self.inner.pairing.compare(&id, &remote.peer, code)?;
-            if !pairing::exchange_votes(&mut stream, decisions).await? { return Ok(false); }
+            if !pairing::exchange_votes(&mut stream, decisions).await? {
+                return Ok(false);
+            }
             // No durable trust before both explicit decisions on this TLS channel.
             // A disconnect after mutual approval can prevent the other device from
             // saving; the final saved acknowledgement distinguishes that outcome.
-            self.inner.pairing.persist_if_waiting(&id, || self.store()?.add_peer(&remote.peer, &remote.cert)).context("无法保存可信设备（请求可能已撤销）")?;
-            timeout(Duration::from_secs(5), pairing::exchange_saved(&mut stream)).await
+            self.inner
+                .pairing
+                .persist_if_waiting(&id, || self.store()?.add_peer(&remote.peer, &remote.cert))
+                .context("无法保存可信设备（请求可能已撤销）")?;
+            timeout(Duration::from_secs(5), pairing::exchange_saved(&mut stream))
+                .await
                 .context("本机已保存，但未确认对方保存；请在两端检查设备列表")?
                 .context("本机已保存，但未确认对方保存；请在两端检查设备列表")?;
             Ok(true)
         };
         if *stop.borrow() {
-            self.inner.pairing.finish(&id, "failed", Some("本机服务已停止".into()));
+            self.inner
+                .pairing
+                .finish(&id, "failed", Some("本机服务已停止".into()));
             return;
         }
         let result = tokio::select! {
@@ -282,7 +405,9 @@ impl Node {
         self.inner.pairing.finish(&id, result.0, result.1);
     }
     pub fn revoke_peer(&self, id: &str) -> Result<()> {
-        self.inner.pairing.revoke_with(id, || self.store()?.revoke_peer(id))
+        self.inner
+            .pairing
+            .revoke_with(id, || self.store()?.revoke_peer(id))
     }
     pub fn update_peer_ip(&self, id: &str, ip: &str, port: u16) -> Result<()> {
         let addr = parse_address(ip, port)?;
@@ -516,6 +641,8 @@ impl Node {
             &env,
             targets,
         )?;
+        self.inner.outbound_ready.notify_waiters();
+        self.inner.outbound_ready.notify_one();
         Ok(msg.id)
     }
     pub async fn send_file(
@@ -546,6 +673,15 @@ impl Node {
         };
         ensure!(p::safe_filename(&filename), "filename is not portable");
         let id = Uuid::new_v4().to_string();
+        let mut prep = self.preparing(
+            conversation,
+            &id,
+            &filename,
+            if dir { 0 } else { meta.len() },
+            dir,
+            false,
+            None,
+        )?;
         let owned_dir = self.inner.root.join("files").join(&id);
         let dest = owned_dir.join(&filename);
         let owned = keep_copy || dir;
@@ -576,7 +712,7 @@ impl Node {
             id,
             sender: self.id().into(),
             group_id: String::new(),
-            sent_at: store::now(),
+            sent_at: prep.draft.sent_at,
             text: String::new(),
             filename,
             file_size: size,
@@ -584,6 +720,7 @@ impl Node {
             folder_archive: dir,
         };
         let result = self.enqueue(conversation, m, Some(stored.clone()), owned, None);
+        prep.committed = result.is_ok();
         if result.is_err() && owned {
             if let Some(parent) = stored.parent() {
                 let _ = fs::remove_dir_all(parent);
@@ -661,6 +798,15 @@ impl Node {
         ensure!(p::safe_filename(&name), "document name is not portable");
         self.recipients(conversation)?;
         let id = Uuid::new_v4().to_string();
+        let mut prep = self.preparing(
+            conversation,
+            &id,
+            &name,
+            original.as_ref().map(|m| m.file_size).unwrap_or(0),
+            folder_archive,
+            original.is_some(),
+            reissue.map(|(_, peer)| peer),
+        )?;
         let dir = self.inner.root.join("files").join(&id);
         let path = dir.join(&name);
         let out = path.clone();
@@ -712,7 +858,7 @@ impl Node {
             id,
             sender: self.id().into(),
             group_id: String::new(),
-            sent_at: store::now(),
+            sent_at: prep.draft.sent_at,
             text: String::new(),
             filename: name,
             file_size: size,
@@ -720,6 +866,7 @@ impl Node {
             folder_archive,
         };
         let result = self.enqueue(conversation, msg, Some(path.clone()), true, reissue);
+        prep.committed = result.is_ok();
         if result.is_err() {
             if let Some(parent) = path.parent() {
                 let _ = fs::remove_dir_all(parent);
@@ -765,6 +912,7 @@ impl Node {
         let path = dir.join(&name);
         let output = path.clone();
         let len = bytes.len() as u64;
+        let mut prep = self.preparing(conversation, &id, &name, len, false, false, None)?;
         let hash = tokio::task::spawn_blocking(move || -> Result<String> {
             fs::create_dir(&dir)?;
             let result = (|| -> Result<String> {
@@ -777,7 +925,9 @@ impl Node {
                     .write(true)
                     .open(&output)
                     .context("create clipboard attachment")?;
-                target.write_all(&bytes).context("write clipboard attachment")?;
+                target
+                    .write_all(&bytes)
+                    .context("write clipboard attachment")?;
                 target.sync_all().context("flush clipboard attachment")?;
                 Ok(blake3::hash(&bytes).to_hex().to_string())
             })();
@@ -791,7 +941,7 @@ impl Node {
             id,
             sender: self.id().into(),
             group_id: String::new(),
-            sent_at: store::now(),
+            sent_at: prep.draft.sent_at,
             text: String::new(),
             filename: name,
             file_size: len,
@@ -799,6 +949,7 @@ impl Node {
             folder_archive: false,
         };
         let result = self.enqueue(conversation, m, Some(path.clone()), true, None);
+        prep.committed = result.is_ok();
         if result.is_err() {
             if let Some(parent) = path.parent() {
                 let _ = fs::remove_dir_all(parent);
@@ -817,7 +968,25 @@ impl Node {
         self.store()?.messages(conversation, before, limit, query)
     }
     pub fn control_transfer(&self, id: &str, peer: &str, action: &str) -> Result<()> {
-        self.store()?.control(id, peer, action)
+        let notice = {
+            let db = self.store()?;
+            let row = db.find_message(id)?;
+            db.control(id, peer, action)?;
+            row.filter(|r| r.outgoing && r.message.is_file())
+        };
+        if action == "resume" {
+            self.inner.outbound_ready.notify_one();
+        }
+        if let Some(row) = notice {
+            let group = self.store()?.group(&row.conversation)?;
+            let phase = match action {
+                "pause" => "paused",
+                "cancel" => "cancelled",
+                _ => "resume",
+            };
+            self.notify_transfer(row.message, group, vec![peer.to_owned()], phase);
+        }
+        Ok(())
     }
     pub fn decide_offer(&self, id: &str, approve: bool) -> Result<()> {
         ensure!(
@@ -861,7 +1030,8 @@ impl Node {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    return Err(e).context("无法删除本地副本，记录已保留，请关闭占用文件的程序后重试")
+                    return Err(e)
+                        .context("无法删除本地副本，记录已保留，请关闭占用文件的程序后重试")
                 }
             }
             if let Some(dir) = path.parent() {
@@ -931,7 +1101,9 @@ impl Node {
         let pairing_slots = Arc::new(Semaphore::new(1));
         let mut stop = self.inner.stop.subscribe();
         loop {
-            if *stop.borrow() { return; }
+            if *stop.borrow() {
+                return;
+            }
             tokio::select! {
                 _=stop.changed()=>{if *stop.borrow(){return}}
                 accept=listener.accept()=>{if let Ok((stream,source))=accept{
@@ -956,7 +1128,101 @@ impl Node {
             }
         }
     }
+    // A notice has no transfer authority. Use a separate authenticated
+    // connection so an older peer ignoring its unknown frame can never
+    // interfere with the durable, version-1 outbox delivery.
+    fn notify_transfer(
+        &self,
+        m: Message,
+        group: Option<GroupManifest>,
+        peers: Vec<String>,
+        phase: &'static str,
+    ) {
+        if m.sender != self.id() || m.validate_notice(phase).is_err() {
+            return;
+        }
+        let revision = transfer_revision();
+        let small = phase == "preparing" && m.file_size < 1024 * 1024;
+        let id = m.id.clone();
+        let conversation = if m.group_id.is_empty() {
+            if peers.len() != 1 || group.is_some() {
+                return;
+            }
+            peers[0].clone()
+        } else {
+            m.group_id.clone()
+        };
+        let mut frame = p::wrap(Payload::Notice(p::TransferNotice {
+            message: Some(m),
+            group: group.clone(),
+            phase: phase.to_owned(),
+        }));
+        frame.revision = revision;
+        let frame = Arc::new(frame);
+        for peer in peers {
+            let node = self.clone();
+            let frame = frame.clone();
+            let id = id.clone();
+            let conversation = conversation.clone();
+            let group = group.clone();
+            self.inner.runtime.spawn(async move {
+                // Avoid opening an extra connection if the formal offer can
+                // already establish the receiver's card in the same UI tick.
+                if small {
+                    sleep(Duration::from_millis(80)).await;
+                }
+                let result = async {
+                    let _permit = node.inner.notice_slots.acquire().await?;
+                    if *node.inner.stop.borrow()
+                        || !node.store()?.preview_active(&id, &peer, phase)?
+                    {
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    let mut io = node.connect_trusted(&peer).await?;
+                    // A revoked peer, reassigned target, or obsolete notice
+                    // must not receive a filename even after a valid TLS setup.
+                    let (current, trusted) = node.recipients(&conversation)?;
+                    if current != group
+                        || !trusted.contains(&peer)
+                        || !node.store()?.preview_active(&id, &peer, phase)?
+                        || *node.inner.stop.borrow()
+                    {
+                        return Ok(());
+                    }
+                    p::write_frame(&mut io, &frame).await?;
+                    io.shutdown().await?;
+                    Ok(())
+                };
+                // Best effort only. A missed preview is replaced by the real
+                // offer. A cancelled peer must not hold up the file worker.
+                let _ = timeout(Duration::from_secs(5), result).await;
+            });
+        }
+    }
+
+    fn authorized_conversation(
+        &self,
+        m: &Message,
+        group: Option<GroupManifest>,
+        peer: &str,
+    ) -> Result<Option<String>> {
+        ensure!(
+            m.sender == peer && self.store()?.cert(peer)?.is_some(),
+            "sender does not match a trusted TLS identity"
+        );
+        if m.group_id.is_empty() {
+            ensure!(group.is_none(), "unexpected group manifest");
+            return Ok(Some(peer.to_owned()));
+        }
+        let g = group.context("group manifest required")?;
+        ensure!(g.id == m.group_id, "group id mismatch");
+        if self.accept_group(&g, peer).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(g.id))
+    }
     async fn handle_connection(&self, stream: TcpStream) -> Result<()> {
+        stream.set_nodelay(true)?;
         let acceptor = TlsAcceptor::from(Arc::new(self.server_config()?));
         let mut stream = timeout(Duration::from_secs(7), acceptor.accept(stream)).await??;
         let cert = stream
@@ -973,6 +1239,9 @@ impl Node {
             "untrusted client fingerprint"
         );
         let env = p::read_frame(&mut stream).await?;
+        let live = env.live;
+        let revision = env.revision;
+        ensure!(revision <= i64::MAX as u64, "invalid revision");
         match env.payload.context("empty payload")? {
             Payload::GroupInvite(g) => {
                 match self.accept_group(&g, &peer) {
@@ -990,42 +1259,45 @@ impl Node {
                     }
                 };
             }
+            Payload::Notice(notice) => {
+                let m = notice.message.context("missing notice metadata")?;
+                m.validate_notice(&notice.phase)?;
+                ensure!(revision > 0, "missing notice revision");
+                if let Some(chat) = self.authorized_conversation(&m, notice.group, &peer)? {
+                    self.store()?
+                        .preview_in(&m, &chat, &notice.phase, revision)?;
+                }
+            }
             Payload::Delivery(delivery) => {
                 let m = delivery.message.context("missing message")?;
                 m.validate()?;
-                ensure!(
-                    m.sender == peer && self.store()?.cert(&peer)?.is_some(),
-                    "sender does not match a trusted TLS identity"
-                );
-                let conversation = if m.group_id.is_empty() {
-                    ensure!(delivery.group.is_none(), "unexpected group manifest");
-                    peer.clone()
-                } else {
-                    let g = delivery.group.context("group manifest required")?;
-                    ensure!(g.id == m.group_id, "group id mismatch");
-                    if self.accept_group(&g, &peer).is_err() {
-                        p::write_frame(
-                            &mut stream,
-                            &p::ack(
-                                p::ACK_PENDING,
-                                0,
-                                "group membership unavailable; pair every member",
-                            ),
-                        )
-                        .await?;
-                        return Ok(());
-                    }
-                    g.id
+                let Some(conversation) = self.authorized_conversation(&m, delivery.group, &peer)?
+                else {
+                    p::write_frame(
+                        &mut stream,
+                        &p::ack(
+                            p::ACK_PENDING,
+                            0,
+                            "group membership unavailable; pair every member",
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
                 };
                 if self.store()?.existing(&m, &conversation)? {
-                    p::write_frame(&mut stream, &p::ack(p::ACK_DONE, m.file_size, "")).await?;
+                    p::write_frame(
+                        &mut stream,
+                        &p::file_ack(p::ACK_DONE, m.file_size, "", live),
+                    )
+                    .await?;
                     return Ok(());
                 }
                 if !m.is_file() {
                     self.store()?.put_incoming(&m, &conversation, None)?;
                     p::write_frame(&mut stream, &p::ack(p::ACK_DONE, 0, "")).await?;
                 } else {
-                    self.receive_file(&mut stream, &m, &conversation).await?;
+                    self.receive_file(&mut stream, &m, &conversation, live, revision)
+                        .await?;
                 }
             }
             _ => bail!("unexpected first frame"),
@@ -1037,30 +1309,45 @@ impl Node {
         io: &mut T,
         m: &Message,
         conversation: &str,
+        live: bool,
+        revision: u64,
     ) -> Result<()> {
         let setting = self.store()?.settings()?;
         if m.file_size > setting.max_receive_bytes {
+            self.store()?
+                .preview_in(m, conversation, "rejected", revision)?;
             p::write_frame(
                 io,
-                &p::ack(p::ACK_REJECTED, 0, "file exceeds receiver size limit"),
+                &p::file_ack(p::ACK_REJECTED, 0, "file exceeds receiver size limit", live),
             )
             .await?;
             return Ok(());
         }
         let status = {
             let mut busy = self.inner.receiving.lock().unwrap();
-            let status = self.store()?.offer(m, setting.auto_receive)?;
+            // A duplicate TLS request must not reset the original writer's
+            // state to "approved" or replace its active revision.
+            ensure!(!busy.contains(&m.id), "transfer already active");
+            let status = self.store()?.offer(m, setting.auto_receive, revision)?;
             if status == "approved" {
-                ensure!(busy.insert(m.id.clone()), "transfer already active");
+                busy.insert(m.id.clone());
             }
             status
         };
         if status == "pending" {
-            p::write_frame(io, &p::ack(p::ACK_PENDING, 0, "awaiting receiver approval")).await?;
+            p::write_frame(
+                io,
+                &p::file_ack(p::ACK_PENDING, 0, "awaiting receiver approval", live),
+            )
+            .await?;
             return Ok(());
         }
         if status == "declined" {
-            p::write_frame(io, &p::ack(p::ACK_REJECTED, 0, "receiver declined")).await?;
+            p::write_frame(
+                io,
+                &p::file_ack(p::ACK_REJECTED, 0, "receiver declined", live),
+            )
+            .await?;
             return Ok(());
         }
         ensure!(status == "approved", "invalid offer state");
@@ -1068,6 +1355,41 @@ impl Node {
             node: self.clone(),
             id: m.id.clone(),
         };
+        let result = self.receive_approved(io, m, conversation, live).await;
+        if let Err(error) = &result {
+            let interrupted = *self.inner.stop.borrow()
+                || error.is::<tokio::time::error::Elapsed>()
+                || error.downcast_ref::<std::io::Error>().is_some_and(|err| {
+                    use std::io::ErrorKind::*;
+                    matches!(
+                        err.kind(),
+                        ConnectionReset
+                            | ConnectionAborted
+                            | UnexpectedEof
+                            | TimedOut
+                            | BrokenPipe
+                            | NotConnected
+                    )
+                });
+            let (phase, reason) = if interrupted {
+                ("interrupted", "连接已中断，等待续传")
+            } else {
+                ("failed", "接收未完成，请检查文件和存储空间")
+            };
+            // Only active receives can transition here. Late errors (e.g. a
+            // lost final acknowledgement) cannot undo a completed receipt.
+            let _ = self.store()?.incoming_state(&m.id, phase, None, reason);
+        }
+        result
+    }
+
+    async fn receive_approved<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        io: &mut T,
+        m: &Message,
+        conversation: &str,
+        live: bool,
+    ) -> Result<()> {
         let partial = self
             .inner
             .root
@@ -1076,6 +1398,7 @@ impl Node {
         let dest_dir = self.inner.root.join("files").join(&m.id);
         let dest = dest_dir.join(&m.filename);
         if dest.exists() {
+            self.store()?.incoming_state(&m.id, "verifying", None, "")?;
             let path = dest.clone();
             let (size, hash) = tokio::task::spawn_blocking(move || hash_file(&path)).await??;
             ensure!(
@@ -1100,15 +1423,24 @@ impl Node {
         }
         let available = fs2::available_space(&self.inner.root)?;
         if m.file_size - offset > available.saturating_sub(128 * 1024 * 1024) {
+            self.store()?
+                .incoming_state(&m.id, "interrupted", Some(offset), "可用存储空间不足")?;
             p::write_frame(
                 io,
-                &p::ack(p::ACK_PENDING, offset, "receiver disk space insufficient"),
+                &p::file_ack(
+                    p::ACK_PENDING,
+                    offset,
+                    "receiver disk space insufficient",
+                    live,
+                ),
             )
             .await?;
             return Ok(());
         }
         file.seek(std::io::SeekFrom::Start(offset)).await?;
-        p::write_frame(io, &p::ack(p::ACK_READY, offset, "")).await?;
+        self.store()?
+            .incoming_state(&m.id, "receiving", Some(offset), "")?;
+        p::write_frame(io, &p::file_ack(p::ACK_READY, offset, "", live)).await?;
         let mut last_report = Instant::now();
         let mut last_sync = offset;
         while offset < m.file_size {
@@ -1129,6 +1461,7 @@ impl Node {
                     return Err(err);
                 }
             };
+            let checkpoint = live && frame.live;
             let Some(Payload::Chunk(chunk)) = frame.payload else {
                 bail!("expected file chunk")
             };
@@ -1150,9 +1483,18 @@ impl Node {
                 file.sync_data().await?;
                 last_sync = offset;
             }
-            if offset == m.file_size || last_report.elapsed() >= Duration::from_millis(150) {
+            if offset == m.file_size
+                || checkpoint
+                || last_report.elapsed() >= Duration::from_millis(150)
+            {
+                // Tokio File writes may still be pending. Do not publish
+                // "written" until the OS has actually accepted this prefix.
+                file.flush().await?;
                 self.store()?.progress_in(&m.id, offset)?;
                 last_report = Instant::now();
+            }
+            if checkpoint && offset < m.file_size {
+                p::write_frame(io, &p::file_ack(p::ACK_WRITTEN, offset, "", true)).await?;
             }
         }
         file.sync_all().await?;
@@ -1161,10 +1503,29 @@ impl Node {
             self.store()?.cert(&m.sender)?.is_some(),
             "sender trust revoked"
         );
+        self.store()?
+            .incoming_state(&m.id, "verifying", Some(offset), "")?;
         let path = partial.clone();
-        let (_, hash) = tokio::task::spawn_blocking(move || hash_file(&path)).await??;
+        let mut hashing = tokio::task::spawn_blocking(move || hash_file(&path));
+        // Keep large-file hashing distinguishable from network stalls. No
+        // extra receipt frame for typical inline images and tiny files.
+        let mut heartbeat = live && m.file_size >= p::CHUNK as u64;
+        let (_, hash) = loop {
+            if !heartbeat {
+                break hashing.await??;
+            }
+            let frame = p::file_ack(p::ACK_VERIFYING, offset, "", true);
+            heartbeat = p::write_frame(io, &frame).await.is_ok();
+            if let Ok(result) = timeout(Duration::from_secs(8), &mut hashing).await {
+                break result??;
+            }
+        };
+        ensure!(
+            self.store()?.cert(&m.sender)?.is_some(),
+            "sender trust revoked"
+        );
         if hash != m.file_hash {
-            self.store()?.offer_set(&m.id, false, &partial)?;
+            self.store()?.reject_corrupt(&m.id, &partial)?;
             p::write_frame(
                 io,
                 &p::ack(p::ACK_REJECTED, 0, "content hash mismatch; retry manually"),
@@ -1204,16 +1565,23 @@ impl Node {
                     }
                 }
             } else {
-                tokio::select! {_=stop.changed()=>{},_=sleep(Duration::from_millis(300))=>{}}
+                tokio::select! {
+                    _=stop.changed()=>{},
+                    _=self.inner.outbound_ready.notified()=>{},
+                    _=sleep(Duration::from_millis(900))=>{}
+                }
             }
         }
     }
-    async fn deliver(&self, q: &Queued) -> Result<Ack> {
+    async fn connect_trusted(
+        &self,
+        id: &str,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let (address, config) = {
-            let peer = self.store()?.peer(&q.peer)?.context("peer not trusted")?;
+            let peer = self.store()?.peer(id)?.context("peer not trusted")?;
             let address: SocketAddr = peer.address.parse()?;
             ensure!(local_ip(address.ip()), "refusing nonlocal peer");
-            (address, self.client_config(&q.peer)?)
+            (address, self.client_config(id)?)
         };
         let tcp = match timeout(Duration::from_secs(3), TcpStream::connect(address)).await {
             Ok(Ok(s)) => s,
@@ -1222,7 +1590,7 @@ impl Node {
                 let hint = self
                     .discoveries()
                     .into_iter()
-                    .find(|d| d.id == q.peer)
+                    .find(|d| d.id == id)
                     .context("peer offline")?;
                 timeout(
                     Duration::from_secs(3),
@@ -1231,8 +1599,9 @@ impl Node {
                 .await??
             }
         };
+        tcp.set_nodelay(true)?;
         let connector = TlsConnector::from(Arc::new(config));
-        let mut io = timeout(
+        let io = timeout(
             Duration::from_secs(7),
             connector.connect(ServerName::try_from("lanpeer.local")?, tcp),
         )
@@ -1244,37 +1613,67 @@ impl Node {
             .and_then(|c| c.first())
             .context("peer certificate unavailable")?;
         ensure!(
-            fingerprint(cert.as_ref()) == q.peer,
+            fingerprint(cert.as_ref()) == id
+                && self.store()?.cert(id)?.as_deref() == Some(cert.as_ref()),
             "server certificate fingerprint mismatch"
         );
-        // A pause/cancel can arrive during TCP or TLS setup, before the
-        // very first byte of a queued text or file offer has been sent.
+        Ok(io)
+    }
+    async fn deliver(&self, q: &Queued) -> Result<Ack> {
+        let mut io = self.connect_trusted(&q.peer).await?;
+        // Populate optional fields at send time (including queued envelopes
+        // persisted by an older release). The canonical payload never changes.
+        let file = match &q.envelope.payload {
+            Some(Payload::Delivery(d)) => d.message.as_ref().filter(|m| m.is_file()),
+            _ => None,
+        };
+        let mut request = q.envelope.clone();
+        if file.is_some() {
+            request.live = true;
+            request.revision = transfer_revision();
+        }
         ensure!(
             self.store()?.is_sending(&q.id, &q.peer)?,
             "transfer stopped"
         );
-        p::write_frame(&mut io, &q.envelope).await?;
-        let first = read_ack(&mut io).await?;
+        p::write_frame(&mut io, &request).await?;
+        let (first, advertised) = read_ack(&mut io).await?;
+        ensure!(
+            [p::ACK_READY, p::ACK_DONE, p::ACK_PENDING, p::ACK_REJECTED].contains(&first.status),
+            "unexpected first response"
+        );
         if first.status != p::ACK_READY {
+            let expected = file.map(|m| m.file_size).unwrap_or(0);
+            ensure!(first.offset <= expected, "invalid acknowledgement offset");
             if first.status == p::ACK_DONE {
-                let expected = match &q.envelope.payload {
-                    Some(Payload::Delivery(d)) => {
-                        d.message.as_ref().map(|m| m.file_size).unwrap_or(0)
-                    }
-                    _ => 0,
-                };
                 ensure!(first.offset == expected, "acknowledged length mismatch");
+            } else if file.is_some() && first.status == p::ACK_PENDING {
+                if first.detail == "awaiting receiver approval" {
+                    self.store()?.outgoing_state(
+                        &q.id,
+                        &q.peer,
+                        "waiting",
+                        None,
+                        Some(advertised),
+                    )?;
+                } else if first.detail == "receiver disk space insufficient" {
+                    self.store()?.outgoing_state(
+                        &q.id,
+                        &q.peer,
+                        "interrupted",
+                        Some(first.offset),
+                        Some(advertised),
+                    )?;
+                }
             }
             return Ok(first);
         }
-        let m = match &q.envelope.payload {
-            Some(Payload::Delivery(d)) => d.message.as_ref().context("missing file manifest")?,
-            _ => bail!("unexpected ready response"),
-        };
+        let m = file.context("unexpected ready response")?;
         ensure!(
-            m.is_file() && first.offset <= m.file_size,
+            first.offset <= m.file_size,
             "receiver requested invalid resume offset"
         );
+        let live = request.live && advertised;
         let path = q.path.as_ref().context("outgoing file unavailable")?;
         let mut file = tokio::fs::File::open(path).await?;
         ensure!(
@@ -1287,8 +1686,12 @@ impl Node {
             self.store()?.progress_out(&q.id, &q.peer, offset)?,
             "transfer stopped"
         );
+        self.store()?
+            .outgoing_state(&q.id, &q.peer, "sending", Some(offset), Some(live))?;
         let mut buf = vec![0u8; p::CHUNK];
         let mut last_report = Instant::now();
+        let mut last_receipt = last_report;
+        let mut had_receipt = false;
         while offset < m.file_size {
             if *self.inner.stop.borrow() {
                 bail!("node stopped")
@@ -1300,29 +1703,84 @@ impl Node {
             }
             let len = ((m.file_size - offset).min(p::CHUNK as u64)) as usize;
             file.read_exact(&mut buf[..len]).await?;
-            p::write_frame(
-                &mut io,
-                &p::wrap(Payload::Chunk(FileChunk {
-                    offset,
-                    data: buf[..len].to_vec(),
-                })),
-            )
-            .await?;
-            offset += len as u64;
-            if last_report.elapsed() >= Duration::from_millis(150) || offset == m.file_size {
+            let next = offset + len as u64;
+            let checkpoint = live
+                && next < m.file_size
+                && (last_receipt.elapsed() >= Duration::from_millis(200)
+                    || (!had_receipt && next - first.offset >= 1024 * 1024));
+            let mut frame = p::wrap(Payload::Chunk(FileChunk {
+                offset,
+                data: buf[..len].to_vec(),
+            }));
+            frame.live = checkpoint;
+            p::write_frame(&mut io, &frame).await?;
+            offset = next;
+            if checkpoint
+                || last_report.elapsed() >= Duration::from_millis(150)
+                || offset == m.file_size
+            {
                 if !self.store()?.progress_out(&q.id, &q.peer, offset)? {
                     self.store()?.checkpoint_out(&q.id, &q.peer, offset)?;
                 }
                 last_report = Instant::now();
             }
+            if checkpoint {
+                let (ack, supported) = read_ack(&mut io).await?;
+                ensure!(
+                    supported && ack.status == p::ACK_WRITTEN && ack.offset == offset,
+                    "invalid write receipt"
+                );
+                self.store()?.outgoing_state(
+                    &q.id,
+                    &q.peer,
+                    "sending",
+                    Some(offset),
+                    Some(true),
+                )?;
+                had_receipt = true;
+                last_receipt = Instant::now();
+            }
         }
-        let final_ack = read_ack(&mut io).await?;
-        ensure!(
-            final_ack.status != p::ACK_DONE || final_ack.offset == m.file_size,
-            "acknowledged length mismatch"
-        );
-        Ok(final_ack)
+        self.store()?
+            .outgoing_state(&q.id, &q.peer, "confirming", None, Some(live))?;
+        let mut verifying = false;
+        loop {
+            let (ack, supported) = read_ack(&mut io).await?;
+            if ack.status == p::ACK_VERIFYING {
+                ensure!(
+                    live && supported && ack.offset == m.file_size,
+                    "invalid verification receipt"
+                );
+                if !verifying {
+                    self.store()?.outgoing_state(
+                        &q.id,
+                        &q.peer,
+                        "verifying",
+                        Some(ack.offset),
+                        Some(true),
+                    )?;
+                    verifying = true;
+                }
+                continue;
+            }
+            ensure!(
+                [p::ACK_DONE, p::ACK_REJECTED, p::ACK_PENDING].contains(&ack.status)
+                    && ack.offset <= m.file_size
+                    && (ack.status != p::ACK_DONE || ack.offset == m.file_size),
+                "invalid final acknowledgement"
+            );
+            return Ok(ack);
+        }
     }
+}
+// Monotonic even for multiple actions in the same millisecond; wall time
+// preserves ordering across normal restarts. Never interpret peer timestamps
+// as local wall time or use this marker to grant trust.
+fn transfer_revision() -> u64 {
+    static LAST: Mutex<u64> = Mutex::new(0);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    *last = (store::now().max(1) as u64 * 1000).max(last.saturating_add(1));
+    *last
 }
 struct ReceivingGuard {
     node: Node,
@@ -1335,15 +1793,23 @@ impl Drop for ReceivingGuard {
         }
     }
 }
-async fn read_ack<T: tokio::io::AsyncRead + Unpin>(stream: &mut T) -> Result<Ack> {
+async fn read_ack<T: tokio::io::AsyncRead + Unpin>(stream: &mut T) -> Result<(Ack, bool)> {
     let e = p::read_frame(stream).await?;
     if let Some(Payload::Ack(a)) = e.payload {
         ensure!(
-            [p::ACK_READY, p::ACK_DONE, p::ACK_PENDING, p::ACK_REJECTED].contains(&a.status)
+            [
+                p::ACK_READY,
+                p::ACK_DONE,
+                p::ACK_PENDING,
+                p::ACK_REJECTED,
+                p::ACK_WRITTEN,
+                p::ACK_VERIFYING
+            ]
+            .contains(&a.status)
                 && a.detail.len() <= 512,
             "invalid ack"
         );
-        Ok(a)
+        Ok((a, e.live))
     } else {
         bail!("expected delivery acknowledgement")
     }
@@ -1471,7 +1937,10 @@ mod deletion_tests {
         #[cfg(windows)]
         let lock = {
             use std::os::windows::fs::OpenOptionsExt;
-            fs::OpenOptions::new().read(true).share_mode(0).open(&copy)?
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&copy)?
         };
         #[cfg(not(windows))]
         {

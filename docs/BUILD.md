@@ -67,3 +67,22 @@ merging. CI asserts actual APK target SDK 36 and absence of ACCESS_LOCAL_NETWORK
 See https://developer.android.com/privacy-and-security/local-network-permission .
 Android 17 physical discovery / manual IP / receiving / reconnect tests remain
 required; target-37 adoption requires permission-gated startup and denial recovery.
+
+
+## 0.3.7 · 聊天传输状态回归
+
+从仓库根目录执行。前端脚本需要 Python Playwright、Chromium 及已完成构建的 app/dist。可使用 CHROMIUM_PATH 指定浏览器，LANPEER_UI_QA_DIR 指向独立的截图目录。
+
+```sh
+cargo test --locked -p lanpeer-core --test live_transfer_process -- --nocapture
+cargo test --locked -p lanpeer-core --no-fail-fast
+(cd app && npm ci && npm run build)
+python3 scripts/live-transfer-ui.py
+python3 scripts/reliability-regression.py
+python3 scripts/chat-actions-regression.py
+python3 scripts/ui-regression.py
+```
+
+三进程测试启动独立临时设备和环回限速代理，核对同一条消息在传输前、接收、暂停、重连、校验后及群聊部分完成、取消、准备失败时的状态。界面回归脚本使用生产前端与模拟 IPC，不能取代两台真机互传。
+
+手工验收时，先让接收端要求手动接受。发送端向侧栏会话拖入文件，先取消一次，再确认。检查接收前不可打开、暂停后可从传输中心继续、切换会话不重复，再检查最终文件内容。群聊用两名接收者，一台先收、另一台等待或拒收，展开设备列表逐项核对。旧端连接只核对本机统计和最终送达，避免将本机写入进度当作远端回执。

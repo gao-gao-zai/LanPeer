@@ -389,6 +389,21 @@ pub fn run() {
         .setup(|app| {
             let root = app.path().app_data_dir()?.join("lanpeer");
             let node = tauri::async_runtime::block_on(Node::start(root, Config::default()))?;
+            // Coalesce byte checkpoints and whole bursts of tiny files. The
+            // event carries no peer, path or filename and polling remains a fallback.
+            let mut changes = node.transfer_events();
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                use tauri::Emitter;
+                while changes.changed().await.is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+                    let revision = *changes.borrow_and_update();
+                    let _ = handle.emit("lanpeer://transfer-changed", revision);
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        if cfg!(target_os = "android") { 520 } else { 310 },
+                    )).await;
+                }
+            });
             app.manage(node);
             #[cfg(target_os = "windows")]
             {

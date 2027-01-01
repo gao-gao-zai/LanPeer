@@ -1,0 +1,59 @@
+/* A single status vocabulary and meter for chats and the transfer center. */
+.file-message {width:360px}
+.file-message .file-bubble {width:100%;padding:17px 20px}
+/* Keep the drawn border away from file text, including a tall group list. */
+.file-message .file-bubble>.ink-file {inset:-2.6% -2%;width:104%;height:105.2%}
+.live-transfer,.flow-detail {
+  min-width:0;
+  color:var(--secondary);
+  font-size:12px;
+  font-variant-numeric:tabular-nums;
+  line-height:1.55;
+  overflow-wrap:anywhere;
+}
+.live-transfer {margin:10px 0 0;border-top:1px solid var(--line)}
+.flow-detail {padding-top:8px}
+.flow-row,.flow-actions,.flow-group {
+  display:flex;
+  align-items:center;
+  gap:5px;
+}
+.flow-row {flex-wrap:wrap}
+.flow-ident {flex:1;min-width:84px}
+.flow-ident>span,.flow-detail small,.flow-group small {display:block;color:var(--secondary);font-size:12px}
+.flow-ident strong,.flow-group strong {
+  color:var(--text);
+  font-size:13px;
+  line-height:1.5;
+  font-weight:650;
+  display:flex;
+  gap:5px;
+  align-items:center;
+}
+.flow-detail:is([data-status=sent],[data-status=received]) strong svg {color:var(--good)}
+.flow-detail:is([data-status=rejected],[data-status=failed]) strong,.flow-percent {color:var(--accent-text)}
+.flow-percent {font-size:15px;font-weight:650}
+.flow-actions .icon-button {width:33px;height:35px}
+.flow-actions :is(.secondary,.primary) {padding:6px 10px;white-space:nowrap}
+.flow-detail .sketch-progress {margin:4px 0}
+.flow-detail .flow-note {margin-top:4px}
+.flow-metrics {display:flex;justify-content:space-between;flex-wrap:wrap;column-gap:5px}
+.flow-metrics span {display:block}
+.flow-group {width:100%;text-align:left;padding:8px 0 3px;justify-content:space-between}
+.flow-group>svg {flex:none}
+.flow-group[aria-expanded=true]>svg {transform:rotate(180deg)}
+.flow-group small {margin-top:2px}
+.flow-members {max-height:min(370px,40dvh);overflow:auto;scrollbar-width:thin;padding-right:3px}
+.flow-members .flow-detail {padding:8px 0;border-top:1px dashed var(--line)}
+.transfer-card .flow-detail {margin:2px 6px 0}
+.transfer-card .flow-detail>.flow-row .icon-button {width:40px;height:40px}
+.transfer-card .flow-metrics,.transfer-card .flow-ident strong {font-size:14px}
+.bubble-footer {max-width:100%}
+@media(max-width:699px){
+ .file-message .file-bubble {padding:16px 15px}
+ .flow-actions {gap:1px}
+ .flow-actions .icon-button {width:38px;height:40px}
+ .flow-actions :is(.secondary,.primary) {min-height:40px;padding:7px 9px}
+ .flow-ident {min-width:82px}
+ .flow-group {min-height:44px}
+}

@@ -4,6 +4,7 @@ import {open,save} from '@tauri-apps/plugin-dialog';
 import {Avatar} from './Avatar';
 import {Modal} from './Widgets';
 import {android,call,native,useData} from './state';
+import {usableAttachment} from './transferState';
 import {availableTarget,targetLabel} from './chatTargets';
 import type {MessageView,Snapshot} from './types';
 
@@ -33,6 +34,7 @@ export function useMessageSelection({rows,snapshot,active,report,forget}:Options
   const enabled=picked!==null;
   const selected=Array.from(picked?.values()??[]).sort((a,b)=>a.rowId-b.rowId);
   const files=selected.filter(isFile);
+  const incomplete=files.some(r=>!usableAttachment(r));
   const hasOwned=files.some(r=>r.owned&&r.localFile);
   const destinations=dialog==='forward'?snapshot.conversations.filter(c=>availableTarget(c,snapshot)):[];
   const target=destinations.find(c=>c.id===targetId);
@@ -107,7 +109,7 @@ export function useMessageSelection({rows,snapshot,active,report,forget}:Options
 
   async function run(operation:Operation) {
     if(busy.current||!selected.length)return;
-    if(operation==='forward'&&!target)return;
+    if(operation==='forward'&&!target||operation!=='delete'&&incomplete)return;
     busy.current=true;
     const items=operation==='save'?files:selected;
     const done=new Set<string>();
@@ -128,7 +130,7 @@ export function useMessageSelection({rows,snapshot,active,report,forget}:Options
           if(operation==='delete'){
             await call('delete_message',{id,deleteOwnedFile:deleteOwned&&row.owned});
           }else if(operation==='save'){
-            if(!row.localFile)throw Error('本机没有此附件');
+            if(!usableAttachment(row))throw Error('本机没有此附件');
             if(android) {
               const path=await save({defaultPath:row.message.filename});
               if(!path){failed.push(...items.slice(i));firstError ||= '已停止保存';break}
@@ -159,16 +161,16 @@ export function useMessageSelection({rows,snapshot,active,report,forget}:Options
   const bar=enabled&&<>
     <div className="selection-bar" role="region" aria-label="所选消息操作">
       <div className="selection-count">
-        <strong aria-live="polite">{progress||'已选 '+selected.length+' 条'}</strong>
+        <strong aria-live="polite">{progress||'已选 '+selected.length+' 条'+(incomplete?' · 含未就绪附件':'')}</strong>
         <button type="button" disabled={!!progress||!rows.length} onClick={()=>setPicked(all?new Map():byId(rows))}>
           {all?'清除选择':'全选已加载'}
         </button>
         <button type="button" aria-label="取消多选" disabled={!!progress} onClick={exit}><X size={18}/>取消</button>
       </div>
       <div className="selection-actions">
-        <button disabled={!native||!selected.length||!!progress} onClick={()=>{setTargetId('');setDialog('forward')}}><Forward size={19}/>转发</button>
+        <button disabled={!native||!selected.length||incomplete||!!progress} title={incomplete?'包含尚不可用的附件':undefined} onClick={()=>{setTargetId('');setDialog('forward')}}><Forward size={19}/>转发</button>
         <button title="复制文本与附件名称" disabled={!selected.length||!!progress} onClick={()=>void copy()}><Copy size={19}/>复制</button>
-        <button disabled={!native||!files.length||!!progress} onClick={()=>void run('save')}><Download size={19}/>保存附件</button>
+        <button disabled={!native||!files.length||incomplete||!!progress} onClick={()=>void run('save')}><Download size={19}/>保存附件</button>
         <button className="selection-delete" disabled={!native||!selected.length||!!progress} onClick={()=>{setDeleteOwned(false);setDialog('delete')}}><Trash2 size={19}/>删除</button>
       </div>
     </div>

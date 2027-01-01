@@ -175,7 +175,7 @@ fn three_os_processes_pair_and_transfer_only_after_both_confirm() {
     let file=a.call(json!({"command":"send_file","peer":bid}));
     b.wait_for(json!({"command":"offers"}),|list|list.as_array().unwrap().iter().any(|x|x["id"]==file && x["status"]=="pending"));
     b.call(json!({"command":"approve","message":file}));
-    b.wait_for(json!({"command":"history","peer":aid}),|list|list.as_array().unwrap().iter().any(|x|x["message"]["id"]==file));
+    b.wait_for(json!({"command":"history","peer":aid}),|list|list.as_array().unwrap().iter().any(|x|x["message"]["id"]==file && x["localFile"].is_string()));
     assert_eq!(b.call(json!({"command":"file_matches","message":file})),true);
     assert_eq!(a.call(json!({"command":"file_matches","message":file})),true);
     // Bidirectional delivery uses the same newly pinned identities, not the

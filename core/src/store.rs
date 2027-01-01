@@ -1,3 +1,4 @@
+mod transfers;
 use crate::protocol::{Envelope, GroupManifest, Message, DEFAULT_RECEIVE_MAX, MAX_FILE};
 use anyhow::{ensure, Result};
 use prost::Message as _;
@@ -7,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+pub use transfers::TransferState;
 
 pub(crate) fn now() -> i64 {
     SystemTime::now()
@@ -57,6 +59,8 @@ pub struct MessageView {
     pub cancelled: u32,
     #[serde(default)]
     pub reissued: u32,
+    #[serde(default)]
+    pub transfers: Vec<TransferState>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,6 +70,8 @@ pub struct Offer {
     pub name: String,
     pub size: u64,
     pub received: u64,
+    #[serde(default)]
+    pub transfer: Option<TransferState>,
     pub status: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,6 +84,10 @@ pub struct OutboxView {
     pub error: String,
     pub name: String,
     pub total: u64,
+    #[serde(default)]
+    pub transfer: Option<TransferState>,
+    #[serde(skip)]
+    is_file: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,9 +116,12 @@ pub struct Snapshot {
     pub conversations: Vec<Conversation>,
     pub offers: Vec<Offer>,
     pub outbox: Vec<OutboxView>,
+    #[serde(default)]
+    pub transfer_revision: u64,
 }
 pub(crate) struct Store {
     conn: Connection,
+    changes: tokio::sync::watch::Sender<u64>,
 }
 pub(crate) enum Targets<'a> {
     All(&'a [String]),
@@ -143,6 +156,7 @@ fn read_view(row: &Row<'_>) -> rusqlite::Result<MessageView> {
         rejected: row.get(8)?,
         cancelled: row.get(9)?,
         reissued: row.get(10)?,
+        transfers: Vec::new(),
     })
 }
 const VIEW_SQL: &str = "SELECT m.rowid,m.conversation,m.payload,m.local_file,m.owned,m.outgoing,
@@ -186,7 +200,12 @@ impl Store {
             "UPDATE outbox SET status='queued' WHERE status='sending'",
             [],
         )?;
-        Ok(Self { conn })
+        let mut store = Self {
+            conn,
+            changes: tokio::sync::watch::channel(0).0,
+        };
+        store.setup_transfers()?;
+        Ok(store)
     }
     pub fn settings(&self) -> Result<Settings> {
         Ok(self.conn.query_row(
@@ -227,6 +246,10 @@ impl Store {
             "peer already revoked or unknown"
         );
         self.conn.execute("UPDATE outbox SET status='cancelled',error='trust revoked' WHERE peer=?1 AND status IN ('sending','queued','paused')",[id])?;
+        self.conn.execute("UPDATE transfer_state SET phase='cancelled',error='设备已取消信任' WHERE peer=?1
+            AND EXISTS(SELECT 1 FROM messages m WHERE m.id=transfer_state.id AND m.outgoing=0 AND m.local_file IS NULL)
+            AND phase!='rejected'",[id])?;
+        self.notify();
         Ok(())
     }
     pub fn set_address(&self, id: &str, addr: &str) -> Result<()> {
@@ -347,8 +370,19 @@ impl Store {
         targets: Targets<'_>,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        tx.execute("INSERT INTO messages(id,conversation,sender,payload,text,filename,at,outgoing,local_file,owned) VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9)",
+        let n=tx.execute("INSERT INTO messages(id,conversation,sender,payload,text,filename,at,outgoing,local_file,owned)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9)
+            ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,local_file=excluded.local_file,owned=excluded.owned
+            WHERE messages.outgoing=1 AND messages.local_file IS NULL AND messages.filename!=''
+             AND messages.filename=excluded.filename AND messages.sender=excluded.sender AND messages.conversation=excluded.conversation",
             params![msg.id,conversation,msg.sender,msg.encode_to_vec(),msg.text,msg.filename,msg.sent_at,path,owned])?;
+        ensure!(n == 1, "outgoing message conflict");
+        if msg.is_file() {
+            tx.execute(
+                "UPDATE transfer_state SET phase='queued',updated=?2 WHERE id=?1",
+                params![msg.id, now()],
+            )?;
+        }
         let encoded = env.encode_to_vec();
         let queue = |peer: &str| {
             tx.execute(
@@ -379,6 +413,7 @@ impl Store {
             }
         }
         tx.commit()?;
+        self.notify();
         Ok(())
     }
     pub fn existing(&self, m: &Message, conversation: &str) -> Result<bool> {
@@ -397,15 +432,22 @@ impl Store {
             );
             return Ok(true);
         }
-        let old: Option<(Vec<u8>, String, bool)> = self
+        let old: Option<(Vec<u8>, String, bool, bool)> = self
             .conn
             .query_row(
-                "SELECT payload,conversation,outgoing FROM messages WHERE id=?1",
+                "SELECT payload,conversation,outgoing,local_file IS NULL FROM messages WHERE id=?1",
                 [&m.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        if let Some((body, chat, outgoing)) = old {
+        if let Some((body, chat, outgoing, no_path)) = old {
+            if m.is_file() && no_path && !outgoing {
+                ensure!(
+                    chat == conversation && transfers::preview_matches(&decode(body)?, m),
+                    "conflicting file metadata"
+                );
+                return Ok(false);
+            }
             ensure!(
                 !outgoing && chat == conversation && body == m.encode_to_vec(),
                 "message id conflict"
@@ -424,7 +466,7 @@ impl Store {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
-        tx.execute("INSERT INTO messages(id,conversation,sender,payload,text,filename,at,outgoing,local_file,owned) VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,1)",
+        tx.execute("INSERT INTO messages(id,conversation,sender,payload,text,filename,at,outgoing,local_file,owned) VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,local_file=excluded.local_file,owned=1",
             params![m.id,conversation,m.sender,m.encode_to_vec(),m.text,m.filename,m.sent_at,path])?;
         tx.execute(
             "INSERT OR IGNORE INTO received_receipts VALUES(?1,?2,?3)",
@@ -435,43 +477,90 @@ impl Store {
             ],
         )?;
         tx.execute("DELETE FROM offers WHERE id=?1", [&m.id])?;
+        tx.execute("DELETE FROM transfer_state WHERE id=?1", [&m.id])?;
         tx.commit()?;
+        self.notify();
         Ok(())
     }
-    pub fn offer(&self, m: &Message, auto: bool) -> Result<String> {
-        let existing: Option<(Vec<u8>, String)> = self
-            .conn
+    pub fn offer(&mut self, m: &Message, auto: bool, revision: u64) -> Result<String> {
+        let chat = if m.group_id.is_empty() {
+            &m.sender
+        } else {
+            &m.group_id
+        };
+        ensure!(
+            self.cert(&m.sender)?.is_some() && !self.existing(m, chat)?,
+            "untrusted or completed offer"
+        );
+        let tx = self.conn.transaction()?;
+        let old = tx
             .query_row(
                 "SELECT payload,status FROM offers WHERE id=?1",
                 [&m.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?;
-        if let Some((body, status)) = existing {
+        let state = if let Some((body, status)) = old {
             ensure!(body == m.encode_to_vec(), "offer id conflict");
-            return Ok(status);
-        }
-        let count: i64 = self.conn.query_row(
-            "SELECT count(*) FROM offers WHERE status!='declined'",
-            [],
-            |r| r.get(0),
+            if status == "declined" {
+                return Ok(status);
+            }
+            status
+        } else {
+            let count: i64 = tx.query_row(
+                "SELECT count(*) FROM offers WHERE status!='declined'",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(count < 256, "too many pending file offers");
+            let state = if auto { "approved" } else { "pending" };
+            tx.execute(
+                "INSERT INTO offers(id,sender,payload,name,size,status) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    m.id,
+                    m.sender,
+                    m.encode_to_vec(),
+                    m.filename,
+                    m.file_size,
+                    state
+                ],
+            )?;
+            state.to_owned()
+        };
+        tx.execute("INSERT INTO messages(id,conversation,sender,payload,text,filename,at,outgoing,local_file,owned)
+            VALUES(?1,?2,?3,?4,'',?5,?6,0,NULL,0)
+            ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE messages.outgoing=0 AND messages.local_file IS NULL",
+            params![m.id,chat,m.sender,m.encode_to_vec(),m.filename,m.sent_at])?;
+        let phase = if state == "approved" {
+            "approved"
+        } else {
+            "waiting"
+        };
+        let n = tx.execute(
+            "INSERT INTO transfer_state(id,peer,phase,revision,live,updated)
+            VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id,peer) DO UPDATE SET
+              phase=?3,revision=?4,live=?5,updated=?6,error=''
+            WHERE (revision<=?4 OR ?4=0) AND phase!='rejected'",
+            params![m.id, m.sender, phase, revision, revision > 0, now()],
         )?;
-        ensure!(count < 256, "too many pending file offers");
-        let state = if auto { "approved" } else { "pending" };
-        self.conn.execute(
-            "INSERT INTO offers(id,sender,payload,name,size,status) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![
-                m.id,
-                m.sender,
-                m.encode_to_vec(),
-                m.filename,
-                m.file_size,
-                state
-            ],
-        )?;
-        Ok(state.into())
+        ensure!(n == 1, "stale transfer attempt");
+        tx.commit()?;
+        self.notify();
+        Ok(state)
     }
     pub fn offer_set(&mut self, id: &str, approve: bool, partial: &Path) -> Result<()> {
+        self.resolve_offer(id, approve, partial, false)
+    }
+    pub fn reject_corrupt(&mut self, id: &str, partial: &Path) -> Result<()> {
+        self.resolve_offer(id, false, partial, true)
+    }
+    fn resolve_offer(
+        &mut self,
+        id: &str,
+        approve: bool,
+        partial: &Path,
+        corrupt: bool,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
         let sql = if approve {
             "UPDATE offers SET status='approved' WHERE id=?1 AND status='pending'"
@@ -488,28 +577,56 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         }
+        tx.execute(
+            "UPDATE transfer_state SET phase=?2,error=?3 WHERE id=?1",
+            params![
+                id,
+                if approve {
+                    "approved"
+                } else if corrupt {
+                    "failed"
+                } else {
+                    "rejected"
+                },
+                if corrupt {
+                    "文件校验未通过，已丢弃临时文件"
+                } else {
+                    ""
+                }
+            ],
+        )?;
         tx.commit()?;
+        self.notify();
         Ok(())
     }
     pub fn progress_in(&self, id: &str, got: u64) -> Result<()> {
         self.conn.execute(
-            "UPDATE offers SET received=?2 WHERE id=?1",
+            "UPDATE offers SET received=?2 WHERE id=?1 AND status='approved'",
             params![id, got],
         )?;
+        self.notify();
         Ok(())
     }
     pub fn next(&self) -> Result<Option<Queued>> {
-        let item=self.conn.query_row("SELECT message_id,peer,envelope,path,attempts FROM outbox WHERE status='queued' AND next_attempt<=?1 ORDER BY seq LIMIT 1",[now()],
+        let item=self.conn.query_row("SELECT message_id,peer,envelope,path,attempts FROM outbox o WHERE status='queued' AND next_attempt<=?1 AND NOT EXISTS(SELECT 1 FROM delivery_claims active WHERE active.peer=o.peer) ORDER BY seq LIMIT 1",[now()],
             |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,u32>(4)?))).optional()?;
         if let Some((id, peer, bytes, path, attempts)) = item {
-            self.conn.execute(
+            let envelope = Envelope::decode(bytes.as_slice())?;
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO delivery_claims(peer,id) VALUES(?1,?2)",
+                params![peer, id],
+            )?;
+            tx.execute(
                 "UPDATE outbox SET status='sending' WHERE message_id=?1 AND peer=?2",
                 params![id, peer],
             )?;
+            tx.execute("UPDATE transfer_state SET phase='queued',resuming=0 WHERE id=?1 AND peer=?2 AND phase!='waiting'",params![id,peer])?;
+            tx.commit()?;
             return Ok(Some(Queued {
                 id,
                 peer,
-                envelope: Envelope::decode(bytes.as_slice())?,
+                envelope,
                 path: path.map(PathBuf::from),
                 attempts,
             }));
@@ -532,6 +649,9 @@ impl Store {
             "UPDATE outbox SET sent=?3 WHERE message_id=?1 AND peer=?2 AND status='sending'",
             params![id, peer, sent],
         )?;
+        if n == 1 {
+            self.notify();
+        }
         Ok(n == 1)
     }
     // A pause can land between periodic UI updates. Save the writer's actual
@@ -542,10 +662,24 @@ impl Store {
              AND status IN ('paused','cancelled','queued')",
             params![id, peer, sent],
         )?;
+        self.notify();
         Ok(())
     }
     pub fn finish(&self, q: &Queued, state: &str, error: &str) -> Result<()> {
-        let delay = 2_i64.pow((q.attempts + 1).min(5)) * 1000;
+        self.conn.execute(
+            "DELETE FROM delivery_claims WHERE peer=?1 AND id=?2",
+            params![q.peer, q.id],
+        )?;
+        let delay = if error == "awaiting receiver approval" {
+            // Limit approval latency without polling a long-offline peer.
+            if q.attempts < 4 {
+                1100
+            } else {
+                4000
+            }
+        } else {
+            2_i64.pow((q.attempts + 1).min(5)) * 1000
+        };
         // A terminal ACK may race a local pause/cancel after the final write.
         // Honor it, but never let a transient failure reactivate a stopped task.
         self.conn.execute(
@@ -560,6 +694,7 @@ impl Store {
                 now() + delay
             ],
         )?;
+        self.notify();
         Ok(())
     }
     pub fn control(&self, id: &str, peer: &str, action: &str) -> Result<()> {
@@ -571,6 +706,7 @@ impl Store {
             self.conn.execute(sql, params![id, peer])? == 1,
             "transfer unavailable"
         );
+        self.notify();
         Ok(())
     }
     pub fn messages(
@@ -591,7 +727,11 @@ impl Store {
                 read_view,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows.into_iter().rev().collect())
+        let mut items: Vec<_> = rows.into_iter().rev().collect();
+        for item in &mut items {
+            self.enrich(item)?;
+        }
+        Ok(items)
     }
     pub fn find_message(&self, id: &str) -> Result<Option<MessageView>> {
         let sql = format!("{VIEW_SQL} WHERE m.id=?1");
@@ -627,6 +767,14 @@ impl Store {
             count == 0,
             "cancel pending transfers before deleting their message"
         );
+        let receiving: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM offers WHERE id=?1 AND status!='declined')
+            OR EXISTS(SELECT 1 FROM transfer_state WHERE id=?1 AND phase IN ('packing','preparing')
+                AND (live IS NULL OR updated>?2))",
+            params![id, now() - 600_000],
+            |r| r.get(0),
+        )?;
+        ensure!(!receiving, "请先处理正在准备或接收的文件");
         tx.execute("DELETE FROM outbox WHERE message_id=?1", [id])?;
         tx.execute("DELETE FROM messages WHERE id=?1", [id])?;
         // Stage all DB changes first. An unlink failure (e.g. a Windows sharing
@@ -668,7 +816,7 @@ impl Store {
         }
         conversations.sort_by(|a, b| b.updated.cmp(&a.updated).then(a.title.cmp(&b.title)));
         let mut stmt=self.conn.prepare("SELECT id,sender,name,size,received,status FROM offers WHERE status!='declined' LIMIT 256")?;
-        let offers = stmt
+        let mut offers = stmt
             .query_map([], |r| {
                 Ok(Offer {
                     id: r.get(0)?,
@@ -676,6 +824,7 @@ impl Store {
                     name: r.get(2)?,
                     size: r.get(3)?,
                     received: r.get(4)?,
+                    transfer: None,
                     status: r.get(5)?,
                 })
             })?
@@ -696,10 +845,11 @@ impl Store {
              ORDER BY CASE o.status WHEN 'sending' THEN 0 WHEN 'queued' THEN 1
                         WHEN 'paused' THEN 2 WHEN 'rejected' THEN 3 ELSE 4 END, o.seq DESC",
         )?;
-        let outbox = stmt
+        let mut outbox = stmt
             .query_map([], |r| {
                 let msg: Option<Vec<u8>> = r.get(5)?;
                 let msg = msg.map(decode).transpose()?;
+                let is_file = msg.is_some();
                 let (name, total) = match msg {
                     Some(m) => (m.filename, m.file_size),
                     None if r.get::<_, bool>(6)? => (String::from("文本消息"), 0),
@@ -707,6 +857,8 @@ impl Store {
                 };
                 Ok(OutboxView {
                     message_id: r.get(0)?,
+                    transfer: None,
+                    is_file,
                     peer_id: r.get(1)?,
                     status: r.get(2)?,
                     sent: r.get(3)?,
@@ -716,7 +868,9 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.task_states(&mut offers, &mut outbox)?;
         Ok(Snapshot {
+            transfer_revision: *self.changes.borrow(),
             id: id.into(),
             port,
             settings: self.settings()?,

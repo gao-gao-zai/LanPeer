@@ -18,17 +18,28 @@ pub const ACK_READY: u32 = 1;
 pub const ACK_DONE: u32 = 2;
 pub const ACK_PENDING: u32 = 3;
 pub const ACK_REJECTED: u32 = 4;
+// These are never sent unless both ends explicitly opted in on this connection.
+pub const ACK_WRITTEN: u32 = 5;
+pub const ACK_VERIFYING: u32 = 6;
 pub const FRAME_DEADLINE: Duration = Duration::from_secs(25);
 
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct Envelope {
     #[prost(uint32, tag = "1")]
     pub version: u32,
-    #[prost(oneof = "envelope::Payload", tags = "2,3,4,5")]
+    #[prost(oneof = "envelope::Payload", tags = "2,3,4,5,7")]
     pub payload: Option<envelope::Payload>,
+    // Delivery requests write receipts. READY accepts. On Chunk, this flag
+    // requests a checkpoint. Other version-1 peers ignore both new fields.
+    #[prost(bool, tag = "6")]
+    pub live: bool,
+    // Orders best-effort notices and formal offers arriving on separate
+    // connections. This does not affect the immutable message or its hash.
+    #[prost(uint64, tag = "8")]
+    pub revision: u64,
 }
 pub mod envelope {
-    use super::{Ack, Delivery, FileChunk, GroupManifest};
+    use super::{Ack, Delivery, FileChunk, GroupManifest, TransferNotice};
     #[derive(Clone, PartialEq, prost::Oneof)]
     pub enum Payload {
         #[prost(message, tag = "2")]
@@ -39,7 +50,20 @@ pub mod envelope {
         Chunk(FileChunk),
         #[prost(message, tag = "5")]
         GroupInvite(GroupManifest),
+        #[prost(message, tag = "7")]
+        Notice(TransferNotice),
     }
+}
+/// Sent on its own authenticated connection. A notice can never grant
+/// approval, receive data, or satisfy a delivery acknowledgement.
+#[derive(Clone, PartialEq, ProstMessage)]
+pub struct TransferNotice {
+    #[prost(message, optional, tag = "1")]
+    pub message: Option<Message>,
+    #[prost(message, optional, tag = "2")]
+    pub group: Option<GroupManifest>,
+    #[prost(string, tag = "3")]
+    pub phase: String,
 }
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct Delivery {
@@ -75,6 +99,23 @@ impl Message {
         !self.filename.is_empty()
     }
     pub fn validate(&self) -> Result<()> {
+        self.validate_fields(false)
+    }
+    pub(crate) fn validate_notice(&self, phase: &str) -> Result<()> {
+        ensure!(
+            matches!(
+                phase,
+                "preparing" | "packing" | "failed" | "paused" | "cancelled" | "resume"
+            ),
+            "unknown transfer notice"
+        );
+        ensure!(
+            self.is_file() && self.text.is_empty(),
+            "file metadata required"
+        );
+        self.validate_fields(true)
+    }
+    fn validate_fields(&self, notice: bool) -> Result<()> {
         ensure!(
             Uuid::parse_str(&self.id).is_ok_and(|u| u.to_string() == self.id),
             "invalid message id"
@@ -93,7 +134,8 @@ impl Message {
         if self.is_file() {
             ensure!(safe_filename(&self.filename), "invalid attachment name");
             ensure!(
-                self.file_size <= MAX_FILE && valid_id(&self.file_hash),
+                self.file_size <= MAX_FILE
+                    && (valid_id(&self.file_hash) || (notice && self.file_hash.is_empty())),
                 "invalid attachment attributes"
             );
         } else {
@@ -206,6 +248,8 @@ pub fn wrap(payload: envelope::Payload) -> Envelope {
     Envelope {
         version: VERSION,
         payload: Some(payload),
+        live: false,
+        revision: 0,
     }
 }
 pub fn ack(status: u32, offset: u64, detail: impl Into<String>) -> Envelope {
@@ -214,6 +258,11 @@ pub fn ack(status: u32, offset: u64, detail: impl Into<String>) -> Envelope {
         offset,
         detail: detail.into(),
     }))
+}
+pub(crate) fn file_ack(status: u32, offset: u64, detail: &str, live: bool) -> Envelope {
+    let mut frame = ack(status, offset, detail);
+    frame.live = live;
+    frame
 }
 pub async fn read_frame<T: AsyncRead + Unpin>(io: &mut T) -> Result<Envelope> {
     tokio::time::timeout(FRAME_DEADLINE, async {
@@ -243,4 +292,91 @@ pub async fn write_frame<T: AsyncWrite + Unpin>(io: &mut T, env: &Envelope) -> R
         Ok(())
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Source-compatible subset of the v0.3.6 wire schema, with no notice,
+    // live negotiation or revision fields. Legacy peers never receive a
+    // standalone notice on a connection carrying a formal delivery.
+    #[derive(Clone, PartialEq, ProstMessage)]
+    struct LegacyEnvelope {
+        #[prost(uint32, tag = "1")]
+        version: u32,
+        #[prost(oneof = "LegacyPayload", tags = "2,3,4,5")]
+        payload: Option<LegacyPayload>,
+    }
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    enum LegacyPayload {
+        #[prost(message, tag = "2")]
+        Delivery(Delivery),
+        #[prost(message, tag = "3")]
+        Ack(Ack),
+        #[prost(message, tag = "4")]
+        Chunk(FileChunk),
+        #[prost(message, tag = "5")]
+        GroupInvite(GroupManifest),
+    }
+
+    fn metadata() -> Message {
+        Message {
+            id: Uuid::new_v4().to_string(),
+            sender: "a".repeat(64),
+            filename: "sample.bin".into(),
+            sent_at: 1_700_000_000_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn legacy_delivery_and_ack_never_negotiate_receipts_accidentally() {
+        let mut message = metadata();
+        message.file_hash = "b".repeat(64);
+        let delivery = Delivery {
+            message: Some(message),
+            group: None,
+        };
+        let mut new = wrap(envelope::Payload::Delivery(delivery.clone()));
+        new.live = true;
+        new.revision = 42;
+        let old = LegacyEnvelope::decode(new.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(old.version, VERSION);
+        assert_eq!(old.payload, Some(LegacyPayload::Delivery(delivery)));
+        let roundtrip = Envelope::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert!(!roundtrip.live);
+        assert_eq!(roundtrip.revision, 0);
+        assert_eq!(roundtrip.payload, new.payload);
+
+        let response = file_ack(ACK_READY, 17, "", true);
+        let old = LegacyEnvelope::decode(response.encode_to_vec().as_slice()).unwrap();
+        let legacy_ack = Envelope::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(legacy_ack, ack(ACK_READY, 17, ""));
+        assert!(!legacy_ack.live);
+    }
+
+    #[test]
+    fn notice_is_metadata_only_and_never_an_offer() {
+        let mut m = metadata();
+        assert!(m.validate_notice("preparing").is_ok());
+        assert!(m.validate().is_err()); // No hash: never valid for a real transfer.
+        for phase in ["received", "approved", "sent", "verifying"] {
+            assert!(m.validate_notice(phase).is_err());
+        }
+        let frame = wrap(envelope::Payload::Notice(TransferNotice {
+            message: Some(m.clone()),
+            group: None,
+            phase: "preparing".into(),
+        }));
+        assert!(LegacyEnvelope::decode(frame.encode_to_vec().as_slice())
+            .unwrap()
+            .payload
+            .is_none());
+        m.text = "not file metadata".into();
+        assert!(m.validate_notice("paused").is_err());
+        m.text.clear();
+        m.filename = "directory/sample.bin".into();
+        assert!(m.validate_notice("packing").is_err());
+    }
 }
