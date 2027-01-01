@@ -79,20 +79,4 @@ jobs:
           path: app/src-tauri/gen/android/app/build/outputs/apk/**/release/*.apk
           if-no-files-found: error
           retention-days: 7
-      - name: Export official Android build-tools for offline signing
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/lanpeer-buildtools"
-          cd "$ANDROID_HOME/build-tools/36.0.0"
-          cp -a apksigner zipalign aapt lib source.properties "$RUNNER_TEMP/lanpeer-buildtools/"
-          if test -d lib64; then cp -a lib64 "$RUNNER_TEMP/lanpeer-buildtools/"; fi 
-          cd "$RUNNER_TEMP/lanpeer-buildtools"
-          find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/lanpeer-buildtools.sha256"
-          cp "$RUNNER_TEMP/lanpeer-buildtools.sha256" SHA256SUMS
-          tar -czf "$RUNNER_TEMP/android-build-tools-36.0.0-linux.tgz" .
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Android-build-tools-36.0.0-linux
-          path: ${{ runner.temp }}/android-build-tools-36.0.0-linux.tgz
-          if-no-files-found: error
-          retention-days: 7
+      # Export the APK only. Install Android SDK Build Tools locally for signing.
