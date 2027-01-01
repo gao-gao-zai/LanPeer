@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
 type ApiResult<T> = Result<T, String>;
+#[cfg(not(target_os = "android"))]
+mod drop_preview;
 mod message_actions;
 #[cfg(target_os = "windows")]
 mod windows_files;
@@ -174,6 +176,20 @@ fn history(
 #[tauri::command]
 fn send_text(node: State<'_, Node>, conversation: String, text: String) -> ApiResult<String> {
     node.send_text(&conversation, &text).map_err(err)
+}
+#[tauri::command]
+async fn inspect_drop_paths(paths: Vec<String>) -> ApiResult<Vec<&'static str>> {
+    #[cfg(not(target_os = "android"))]
+    {
+        tauri::async_runtime::spawn_blocking(move || drop_preview::inspect(paths))
+            .await
+            .map_err(err)?
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = paths;
+        Err("侧栏文件拖放仅用于桌面端。".into())
+    }
 }
 #[tauri::command]
 async fn document_names(_app: tauri::AppHandle, uris: Vec<String>) -> ApiResult<Vec<String>> {
@@ -434,6 +450,7 @@ pub fn run() {
             create_group,
             history,
             send_text,
+            inspect_drop_paths,
             document_names,
             send_file,
             send_pasted,

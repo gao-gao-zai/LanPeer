@@ -3,7 +3,7 @@ import {AnimatePresence,motion,useReducedMotion as useSystemReducedMotion} from 
 import {useBatch,takeFailed,submitBatch,type PendingAttachment} from './attachmentBatch';
 import {Resend,Abandon} from './TransferDecisions';
 import {IconButton,Modal} from './Widgets';
-import {useQuickDrop,QuickDropSetting,type Preview} from './QuickDrop';
+import {useQuickDrop,type Preview} from './QuickDrop';
 import {useMessageSelection,type MessageSelection} from './MessageSelection';
 import {targetLabel,peerLabel} from './chatTargets';
 import {useVirtualizer} from '@tanstack/react-virtual';
@@ -522,9 +522,9 @@ export function App(){
               const name=targetLabel(c,snapshot);
               return <button type="button" data-chat-id={c.id} key={c.id} onClick={()=>choose(c.id)}
                 className={'conversation-item '+((selected===c.id||(!selected&&recentSelection===c.id))?'selected':'')+(highlighted?' drop-target':'')}
-                aria-pressed={selected===c.id} title={android?undefined:'拖到此处发送给 '+name}>
+                aria-pressed={selected===c.id} title={android?undefined:'拖到此处预览，确认后发送给 '+name}>
                 <span className="avatar-wrap"><Avatar name={c.title} id={c.id} group={c.group} size={52}/>{!c.group&&<i className={'presence-dot '+(discovered(c.id)?'seen':'unseen')} title={discovered(c.id)?'附近发现':'未发现广播'}/>}</span>
-                <div className="conversation-text"><strong>{name}</strong><span>{highlighted?(quick.confirm?'松开后确认发送':'松开发送到此会话'):c.last||'开始聊天'}</span></div>
+                <div className="conversation-text"><strong>{name}</strong><span>{highlighted?'松开后确认发送':c.last||'开始聊天'}</span></div>
                 <span className="conversation-time">{highlighted?<Send size={18}/>:chatDate(c.updated)}</span>
               </button>
             })}
@@ -974,9 +974,8 @@ function SettingsPage({snapshot,report}:{snapshot:Snapshot;report:(s:string)=>vo
  return <><div className="page-heading"><div><h1>设置</h1><p>管理本机、外观、传输及本地数据。</p></div></div>
  <section className="settings-card"><div className="settings-section-heading"><h2>我的设备</h2><span>本机身份</span></div><div className="profile-avatar-setting"><Avatar id={snapshot.id} name={snapshot.settings.name} size={60}/><div><strong>本机头像</strong><p>原色图片 · 仅本机显示</p></div><button className="secondary" disabled={!snapshot.id} onClick={()=>setAvatarOpen(true)}>更换头像</button></div>{avatarOpen&&<AvatarEditor targetId={snapshot.id} name={snapshot.settings.name} own onClose={()=>setAvatarOpen(false)}/>}<label className="field">显示名称<input value={name} onChange={e=>{editedName.current=true;setName(e.target.value)}} maxLength={64}/></label><p className="settings-help">设备指纹由本机证书生成；更改名称不会改变身份。</p><div className="settings-inline-actions"><button className="primary" disabled={!native||!snapshot.id||!validName||saving!==null} onClick={()=>void apply('name')}>{saving==='name'?'正在保存…':'保存设备名称'}</button></div></section>
  <AppearanceSettings motion={motionPref} limited={limited} setMotion={setMotionPreference} onReset={()=>report('已恢复外观默认值；头像、传输设置和聊天记录未更改。')}/>
- {native&&!android&&<section className="settings-card"><div className="settings-section-heading"><h2>快捷发送</h2><span>仅本机生效</span></div><QuickDropSetting/></section>}
  <section className="settings-card"><div className="settings-section-heading"><h2>接收与存储</h2><span>实际传输策略</span></div><label className="toggle-row"><div><strong>自动接收可信设备的文件</strong><p>关闭后，未超限的附件将在传输中心等待批准；不会影响文本消息接收。</p></div><input type="checkbox" role="switch" checked={auto} onChange={e=>{editedTransfer.current=true;setAuto(e.target.checked)}}/></label><label className="field">单个接收文件最大大小（GiB）<input type="number" inputMode="decimal" min="0" max="128" step="0.5" value={max} onChange={e=>{editedTransfer.current=true;setMax(e.target.value)}}/></label><p className="settings-help">1 GiB = 1024 MiB，范围 0–128；超过上限的附件不会接收。设为 0 时只允许空文件。</p><div className="settings-inline-actions"><button className="primary" disabled={!native||!snapshot.id||!validMax||saving!==null} onClick={()=>void apply('transfer')}>{saving==='transfer'?'正在保存…':'保存传输设置'}</button></div></section>
  <section className="settings-card"><div className="settings-section-heading"><h2>连接</h2><span>只读状态</span></div><dl className="settings-facts"><dt>连接方式</dt><dd>局域网直连</dd><dt>本机服务端口</dt><dd>{snapshot.id?snapshot.port:'未连接'}</dd><dt>已信任设备</dt><dd>{snapshot.peers.filter(p=>p.trusted).length} 台</dd><dt>中心服务器</dt><dd>无需服务器</dd></dl><p className="settings-help">请在设备页面连接另一台设备。Android 后台、系统通知与开机启动尚未完整验证，因此此处不提供无效开关。</p></section>
  <section className="settings-card"><div className="settings-section-heading"><h2>本地数据</h2><span>离线保留</span></div><div className="setting-action"><FolderDown size={23}/><div><strong>导出本地历史备份</strong><p>导出数据库和已保存的附件副本；不会导出私钥或外部路径引用的文件。恢复工具仍待验证。</p></div><button className="secondary" disabled={!native||android} onClick={()=>void backup()}>导出</button></div>{android&&<p className="settings-help">Android 文档目录备份适配尚未完成；可使用桌面导出功能。</p>}</section>
- <div className="about"><ShieldCheck size={20}/><span>LanPeer 0.3.5 · 开发预览<br/>仅局域网 P2P，无中心服务。</span></div></>
+ <div className="about"><ShieldCheck size={20}/><span>LanPeer 0.3.6 · 开发预览<br/>仅局域网 P2P，无中心服务。</span></div></>
 }

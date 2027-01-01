@@ -134,7 +134,7 @@ fn memory_bytes(h: Handle, maximum: usize) -> Result<Vec<u8>> {
     unsafe { GlobalUnlock(h); }
     Ok(result)
 }
-fn ordinary_absolute_file_path(path: &Path) -> bool {
+pub(crate) fn ordinary_absolute_file_path(path: &Path) -> bool {
     if !path.is_absolute() { return false; }
     let mut parts = path.components();
     let prefix = match parts.next() {

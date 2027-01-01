@@ -14,8 +14,30 @@
   color:var(--accent-text);
   font-weight:650;
 }
-.quick-drop-list {overflow:auto;max-height:36vh;overflow-wrap:anywhere;padding-inline-start:24px}
-.quick-drop-list li {padding:4px 0}
+.drop-recipient {
+  display:flex;
+  align-items:center;
+  gap:12px;
+  padding:13px 15px;
+  background:var(--selected-paper);
+  border-radius:var(--shape-surface);
+  overflow-wrap:anywhere;
+}
+:root[data-interface-style=ink] .drop-recipient {
+  border-radius:17px 20px 16px 21px / 20px 16px 19px 15px;
+}
+.drop-recipient svg,.quick-drop-list svg {color:var(--accent-text);flex:none}
+.drop-recipient strong {font-size:16px}
+.drop-recipient p,.drop-folder-note {color:var(--secondary);font-size:13px;margin-top:5px}
+.drop-members,.quick-drop-list {list-style:none;overflow:auto;overflow-wrap:anywhere;padding:0;overscroll-behavior:contain}
+.drop-members {display:flex;flex-wrap:wrap;gap:6px;max-height:14dvh;margin:9px 0 0}
+.drop-members li {font-size:13px;border:1px solid var(--line);border-radius:var(--shape-control);padding:4px 9px}
+.quick-drop-list {max-height:30dvh;margin:10px 0 0}
+.quick-drop-list li {display:flex;gap:11px;align-items:center;padding:11px 3px}
+.quick-drop-list li+li {border-top:1px solid var(--line)}
+.quick-drop-list li>div {flex:1;min-width:0;font-size:14px;line-height:1.45}
+.quick-drop-list small {display:block;font-size:12px;color:var(--muted);margin-top:3px}
+.quick-drop-list li>span {flex:none;color:var(--secondary);font-size:12px}
 .chat-stage .composer[hidden] {display:none!important}
 .message-row[role=checkbox] {
   border-radius:var(--shape-control);
