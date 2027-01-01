@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
 type ApiResult<T> = Result<T, String>;
+mod message_actions;
 #[cfg(target_os = "windows")]
 mod windows_files;
 #[derive(serde::Serialize)]
@@ -341,7 +342,10 @@ pub fn run() {
             let node = tauri::async_runtime::block_on(Node::start(root, Config::default()))?;
             app.manage(node);
             #[cfg(target_os = "windows")]
-            windows_chrome::configure(app);
+            {
+                windows_chrome::configure(app);
+                windows_files::incoming::configure(app);
+            }
             // No hidden daemon or startup registration. Explicit tray actions on desktop.
             #[cfg(desktop)]
             {
@@ -407,6 +411,8 @@ pub fn run() {
             decide_offer,
             open_attachment,
             save_attachment,
+            message_actions::forward_attachment,
+            message_actions::save_attachment_to_folder,
             delete_message,
             export_backup
         ])

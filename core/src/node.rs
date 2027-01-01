@@ -591,9 +591,42 @@ impl Node {
         &self,
         conversation: &str,
         name: String,
+        reader: R,
+    ) -> Result<String> {
+        self.import_reader(conversation, name, reader, None).await
+    }
+
+    /// Forward a new, independent copy of the exact attachment in history.
+    /// A linked source may have been edited or replaced since it was sent.
+    pub async fn forward_attachment(&self, id: &str, conversation: &str) -> Result<String> {
+        let row = self.store()?.find_message(id)?.context("消息不存在")?;
+        let source = row.local_file.context("该消息没有本地附件")?;
+        let meta =
+            fs::symlink_metadata(&source).context("找不到本地附件，原文件可能已移动或删除")?;
+        ensure!(meta.is_file(), "原附件已不再是普通文件");
+        ensure!(
+            meta.len() == row.message.file_size,
+            "附件内容已更改，无法转发"
+        );
+        let file = fs::File::open(source).context("无法打开本地附件")?;
+        self.import_reader(
+            conversation,
+            row.message.filename.clone(),
+            file.take(row.message.file_size + 1),
+            Some(row.message),
+        )
+        .await
+    }
+
+    async fn import_reader<R: std::io::Read + Send + 'static>(
+        &self,
+        conversation: &str,
+        name: String,
         mut reader: R,
+        original: Option<Message>,
     ) -> Result<String> {
         use std::io::Write;
+        let folder_archive = original.as_ref().is_some_and(|m| m.folder_archive);
         ensure!(p::safe_filename(&name), "document name is not portable");
         self.recipients(conversation)?;
         let id = Uuid::new_v4().to_string();
@@ -628,8 +661,15 @@ impl Node {
                     target.write_all(&buf[..len])?;
                     hash.update(&buf[..len]);
                 }
+                let hash = hash.finalize().to_hex().to_string();
+                if let Some(m) = original {
+                    ensure!(
+                        count == m.file_size && hash == m.file_hash,
+                        "附件内容已更改，无法转发"
+                    );
+                }
                 target.sync_all()?;
-                Ok((count, hash.finalize().to_hex().to_string()))
+                Ok((count, hash))
             })();
             if result.is_err() {
                 let _ = fs::remove_dir_all(&dir);
@@ -646,7 +686,7 @@ impl Node {
             filename: name,
             file_size: size,
             file_hash: hash,
-            folder_archive: false,
+            folder_archive,
         };
         let result = self.enqueue(conversation, msg, Some(path.clone()), true);
         if result.is_err() {

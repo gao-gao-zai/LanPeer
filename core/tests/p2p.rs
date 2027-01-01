@@ -335,6 +335,62 @@ async fn folder_archive_clipboard_and_backup_without_private_key() {
     b.stop();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forward_attachments_preserves_original_bytes_and_rejects_changed_sources() {
+    let ar = TempDir::new().unwrap();
+    let br = TempDir::new().unwrap();
+    let cr = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let a = node(&ar, 0).await;
+    let b = node(&br, 0).await;
+    let c = node(&cr, 0).await;
+    pair(&a, &b);
+    pair(&b, &c);
+    let folder = outside.path().join("相册");
+    fs::create_dir(&folder).unwrap();
+    let image = folder.join("原图.png");
+    fs::write(&image, b"original").unwrap();
+    let archive = a.send_file(b.id(), folder, true).await.unwrap();
+    let linked = b.send_file(a.id(), image.clone(), false).await.unwrap();
+    eventually(|| b.local_file(&archive).is_ok() && a.local_file(&linked).is_ok()).await;
+
+    let original = fs::read(b.local_file(&archive).unwrap()).unwrap();
+    let zip = b.forward_attachment(&archive, c.id()).await.unwrap();
+    let photo = b.forward_attachment(&linked, c.id()).await.unwrap();
+    assert_ne!(zip, archive);
+    assert_ne!(photo, linked);
+    b.delete_message(&archive, true).unwrap();
+    let copies = || fs::read_dir(br.path().join("files")).unwrap().count();
+    let before = copies();
+    // Same length, different contents. Verify the copy before queueing it.
+    fs::write(&image, b"modified").unwrap();
+    assert!(b.forward_attachment(&linked, c.id()).await.is_err());
+    assert_eq!(copies(), before);
+    fs::remove_file(&image).unwrap();
+    assert!(b.forward_attachment(&linked, c.id()).await.is_err());
+    assert!(b.forward_attachment(&archive, c.id()).await.is_err());
+    let sent = b.history(c.id(), None, 20, "").unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|m| m.owned));
+
+    eventually(|| c.local_file(&zip).is_ok() && c.local_file(&photo).is_ok()).await;
+    let received = c.history(b.id(), None, 20, "").unwrap();
+    let folder = &received
+        .iter()
+        .find(|m| m.message.id == zip)
+        .unwrap()
+        .message;
+    assert!(folder.folder_archive);
+    assert_eq!(folder.filename, "相册.zip");
+    assert_eq!(fs::read(c.local_file(&zip).unwrap()).unwrap(), original);
+    assert_eq!(
+        fs::read(c.local_file(&photo).unwrap()).unwrap(),
+        b"original"
+    );
+    a.stop();
+    b.stop();
+    c.stop();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_import_and_export_adapters_preserve_bytes() {
     let ar = TempDir::new().unwrap();
     let br = TempDir::new().unwrap();

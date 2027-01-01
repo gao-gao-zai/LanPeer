@@ -15,6 +15,12 @@ npm run dev
 ```
 Opening the Vite site in a browser displays a clearly labelled **UI preview**. Networking, stored messages and files require the native Tauri process. The frontend production build does not prove the native binary has built.
 
+### Chat selection and targeted drop regression
+
+After building the production frontend, run `python scripts/chat-actions-regression.py` from the repository root with Playwright and Chromium installed. Set `CHROMIUM_PATH` for a local Chromium executable. All fixture devices, message IDs and file paths are synthetic. The tests cover desktop and mobile selection, partial failure, confirmation and target identity across navigation at device scale factor 2. The native forwarding test runs as part of `cargo test --locked -p lanpeer-core`.
+
+For native acceptance, use test devices with disposable files. Drag a mixed Explorer selection, browser address, page hyperlink and image onto a private chat and a group at 100% and 150% display scaling. Check the drop highlight, exactly one enqueue per item, and an unchanged draft. Repeat over empty space, a dialog, an untrusted peer and the active chat preview. Verify the optional confirmation setting survives reopening. In Android, save two attachments and cancel the second system picker. Only the unfinished selection should remain.
+
 ## Windows 10/11 native
 Install Rust stable, Visual Studio Build Tools with C++ desktop workload + Windows SDK, Node 22+, WebView2, then:
 ```sh

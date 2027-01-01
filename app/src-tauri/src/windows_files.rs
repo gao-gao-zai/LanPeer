@@ -1,5 +1,6 @@
 //! Explicit native Windows clipboard and shell-file operations. No clipboard
 //! monitoring, arbitrary IPC path exports, elevation, or global FS permission.
+pub(crate) mod incoming;
 use super::ClipboardContent;
 use std::{
     ffi::{c_void, OsStr},
@@ -495,6 +496,27 @@ pub fn drag_file(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dropped_links_accept_only_a_single_web_address() {
+        fn utf16(text: &str) -> Vec<u8> {
+            text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect()
+        }
+        let https = "https://example.invalid/文件?key=5#段落";
+        assert_eq!(incoming::web_link(&utf16(https), true).as_deref(), Some(https));
+        let http = "http://example.invalid/sample?a=1&b=2";
+        assert_eq!(incoming::web_link(http.as_bytes(), false).as_deref(), Some(http));
+        for text in ["", "a note", r"C:\资料\本地.txt", "file:///C:/local.txt",
+                     "http:", "https://", "https://example.invalid/\nhttps://other.invalid"] {
+            assert!(incoming::web_link(&utf16(text), true).is_none());
+        }
+    }
+    #[test]
+    fn incoming_drag_never_requests_a_move() {
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE};
+        assert_eq!(incoming::safe_effect(DROPEFFECT_COPY | DROPEFFECT_MOVE), DROPEFFECT_COPY);
+        assert_eq!(incoming::safe_effect(DROPEFFECT_LINK), DROPEFFECT_LINK);
+        assert_eq!(incoming::safe_effect(DROPEFFECT_MOVE), DROPEFFECT_NONE);
+    }
     #[test]
     fn dib_bounds_and_header() {
         let mut dib = vec![0; 48];

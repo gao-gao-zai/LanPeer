@@ -4,4 +4,5 @@ import {App} from './App';
 import './style.css';
 import './window.css';
 import './appearance.css';
+import './chat-actions.css';
 ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode><App/></React.StrictMode>);

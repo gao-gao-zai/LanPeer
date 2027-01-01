@@ -1,0 +1,87 @@
+/* Sidebar drops keep the active chat, input and selected-row ink in place. */
+.chat-list .conversation-item.drop-target {
+  background:var(--selected-paper);
+  border-radius:var(--shape-surface);
+  outline:2px dashed var(--accent);
+  outline-offset:-3px;
+  transition:none;
+}
+:root[data-interface-style=ink] .conversation-item.drop-target {
+  border-radius:22px 17px 24px 14px / 17px 22px 16px 21px;
+}
+.conversation-item.drop-target .conversation-text span,
+.conversation-item.drop-target .conversation-time {
+  color:var(--accent-text);
+  font-weight:650;
+}
+.quick-drop-list {overflow:auto;max-height:36vh;overflow-wrap:anywhere;padding-inline-start:24px}
+.quick-drop-list li {padding:4px 0}
+.chat-stage .composer[hidden] {display:none!important}
+.message-row[role=checkbox] {
+  border-radius:var(--shape-control);
+  cursor:pointer;
+  position:relative;
+  min-height:46px;
+  user-select:none;
+  padding-inline-start:37px;
+}
+.message-row[aria-checked=true] {background:var(--selected-paper)}
+.message-row[role=checkbox]:focus-visible {
+  outline:2px solid var(--accent);
+  outline-offset:-2px;
+}
+.message-row[role=checkbox] .message-body,
+.message-row[role=checkbox] .message-avatar {pointer-events:none}
+.message-row[role=checkbox] .bubble-footer .icon-button,
+.message-row[role=checkbox] .file-card .icon-button,
+.message-row[role=checkbox] .inline-transfer .icon-button {display:none}
+.selection-mark {
+  display:grid;
+  place-items:center;
+  width:21px;
+  height:21px;
+  border:1.6px solid var(--muted);
+  border-radius:50%;
+  position:absolute;
+  inset-inline-start:8px;
+  top:50%;
+  transform:translateY(-50%);
+  color:var(--paper);
+  pointer-events:none;
+}
+[aria-checked=true]>.selection-mark {border-color:var(--ink);background:var(--ink)}
+.selection-bar {
+  flex:none;
+  border-top:1px solid var(--line);
+  background:var(--paper);
+  padding:5px 16px calc(9px + env(safe-area-inset-bottom));
+}
+.selection-count,.selection-actions,.selection-bar button {
+  display:flex;
+  align-items:center;
+  gap:7px;
+}
+.selection-count {color:var(--secondary);font-size:13px}
+.selection-count strong {color:var(--ink);margin-right:auto}
+.selection-count button {font-size:13px;min-height:38px}
+.selection-actions {justify-content:space-evenly}
+.selection-bar button {justify-content:center;border-radius:var(--shape-control);padding:4px 9px}
+.selection-actions button {min-height:46px;flex:1;font-size:14px;font-weight:600;white-space:nowrap}
+.selection-bar button:hover:not(:disabled) {background:var(--hover)}
+.selection-bar button:disabled {opacity:.42;cursor:default}
+.selection-bar .selection-delete {color:var(--danger,#bb3d2e)}
+.selection-bar button:focus-visible {outline:2px solid var(--accent)}
+@media(max-width:830px) {
+  .selection-bar {padding-inline:9px}
+  .selection-actions {gap:2px}
+  .selection-bar button {padding-inline:4px}
+  .selection-count button {min-height:44px}
+  .selection-actions button {font-size:12px;flex-direction:column;min-height:50px;gap:3px}
+  .message-row[role=checkbox] .message-avatar {display:none}
+  .message-row[role=checkbox] .message-body {max-width:100%}
+}
+
+/* A result notification must not eat the next batch action or a drop. */
+.app-shell .toast {pointer-events:none;overflow-wrap:anywhere}
+.app-shell .toast .icon-button {pointer-events:auto}
+.main-grid:has(.selection-bar)~.toast {bottom:calc(126px + env(safe-area-inset-bottom))}
