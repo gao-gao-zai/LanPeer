@@ -435,3 +435,162 @@ fn windows_clipboard_flush_regression() {
     assert_eq!(error.raw_os_error(), Some(5));
     assert_eq!(fs::read(&path).unwrap(), b"pasted bytes");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiver_can_discard_an_abandoned_approved_offer_and_its_partial() {
+    let ar = TempDir::new().unwrap();
+    let br = TempDir::new().unwrap();
+    let a = node(&ar, 0).await;
+    let b = node(&br, 0).await;
+    pair(&a, &b);
+    let mut cfg = b.snapshot().unwrap().settings;
+    cfg.auto_receive = false;
+    b.settings(cfg).unwrap();
+    let id = a
+        .send_reader(b.id(), "sample.dat".into(), &b"test"[..])
+        .await
+        .unwrap();
+    eventually(|| b.snapshot().unwrap().offers.iter().any(|o| o.id == id)).await;
+    a.control_transfer(&id, b.id(), "cancel").unwrap();
+    b.decide_offer(&id, true).unwrap();
+    let partial = br.path().join("partials").join(format!("{id}.part"));
+    fs::write(&partial, b"te").unwrap();
+    b.decide_offer(&id, false).unwrap();
+    assert!(!partial.exists());
+    assert!(b.snapshot().unwrap().offers.is_empty());
+    assert!(b.decide_offer(&id, true).is_err());
+    assert!(b.history(a.id(), None, 10, "").unwrap().is_empty());
+    a.stop();
+    b.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_group_attachment_requires_one_new_request_to_the_declining_peer() {
+    let ar = TempDir::new().unwrap();
+    let br = TempDir::new().unwrap();
+    let cr = TempDir::new().unwrap();
+    let a = node(&ar, 0).await;
+    let b = node(&br, 0).await;
+    let c = node(&cr, 0).await;
+    pair(&a, &b);
+    pair(&a, &c);
+    pair(&b, &c);
+    let mut cfg = b.snapshot().unwrap().settings;
+    cfg.auto_receive = false;
+    b.settings(cfg).unwrap();
+    let group = a
+        .create_group("test group", vec![b.id().into(), c.id().into()])
+        .unwrap();
+    let source = ar.path().join("draft");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("file.txt"), b"one version").unwrap();
+    let old = a.send_file(&group, source, true).await.unwrap();
+    eventually(|| b.snapshot().unwrap().offers.iter().any(|o| o.id == old)).await;
+    b.decide_offer(&old, false).unwrap();
+    eventually(|| {
+        a.snapshot()
+            .unwrap()
+            .outbox
+            .iter()
+            .any(|t| t.message_id == old && t.peer_id == b.id() && t.status == "rejected")
+    })
+    .await;
+    assert!(a.control_transfer(&old, b.id(), "resume").is_err());
+    assert!(a.control_transfer(&old, b.id(), "cancel").is_err());
+    assert!(a.resend_rejected(&old, c.id()).await.is_err());
+    let prior = a.history(&group, None, 10, "").unwrap().pop().unwrap();
+    assert_eq!(
+        (prior.delivered, prior.rejected, prior.recipients),
+        (1, 1, 2)
+    );
+    // The original approval cannot be revived. Even simultaneous retries
+    // create only one new ID and a separate, independently owned file.
+    assert!(b.decide_offer(&old, true).is_err());
+    let (first, second) = tokio::join!(
+        a.resend_rejected(&old, b.id()),
+        a.resend_rejected(&old, b.id())
+    );
+    assert_ne!(first.is_ok(), second.is_ok());
+    let new_id = first.or(second).unwrap();
+    assert_ne!(old, new_id);
+    let rows = a.history(&group, None, 10, "").unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].delivered, rows[0].reissued, rows[0].rejected),
+        (1, 1, 0)
+    );
+    assert_eq!(rows[1].recipients, 1);
+    assert!(rows[1].message.folder_archive);
+    assert_ne!(rows[0].local_file, rows[1].local_file);
+    assert_eq!(fs::read_dir(ar.path().join("files")).unwrap().count(), 2);
+    a.delete_message(&old, true).unwrap();
+    eventually(|| {
+        b.snapshot()
+            .unwrap()
+            .offers
+            .iter()
+            .any(|o| o.id == new_id && o.status == "pending")
+    })
+    .await;
+    b.decide_offer(&new_id, true).unwrap();
+    eventually(|| {
+        let rows = a.history(&group, None, 10, "").unwrap();
+        rows.len() == 1 && rows[0].delivered == 1
+    })
+    .await;
+    let bytes = fs::read(c.local_file(&old).unwrap()).unwrap();
+    assert_eq!(fs::read(b.local_file(&new_id).unwrap()).unwrap(), bytes);
+    assert_eq!(c.history(&group, None, 10, "").unwrap().len(), 1);
+    assert_eq!(b.history(&group, None, 10, "").unwrap().len(), 1);
+    assert!(a.snapshot().unwrap().outbox.is_empty());
+    a.stop();
+    b.stop();
+    c.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejection_survives_restart_and_reissue_checks_the_original_bytes() {
+    let ar = TempDir::new().unwrap();
+    let br = TempDir::new().unwrap();
+    let a = node(&ar, 0).await;
+    let b = node(&br, 0).await;
+    pair(&a, &b);
+    let mut cfg = b.snapshot().unwrap().settings;
+    cfg.auto_receive = false;
+    b.settings(cfg).unwrap();
+    let path = ar.path().join("linked.txt");
+    fs::write(&path, b"original").unwrap();
+    let id = a.send_file(b.id(), path.clone(), false).await.unwrap();
+    eventually(|| b.snapshot().unwrap().offers.iter().any(|o| o.id == id)).await;
+    b.decide_offer(&id, false).unwrap();
+    eventually(|| {
+        a.snapshot()
+            .unwrap()
+            .outbox
+            .iter()
+            .any(|o| o.status == "rejected")
+    })
+    .await;
+    a.stop();
+    sleep(Duration::from_millis(350)).await;
+    let a = node(&ar, 0).await;
+    fs::write(&path, b"modified").unwrap();
+    assert!(a.resend_rejected(&id, b.id()).await.is_err());
+    assert_eq!(a.snapshot().unwrap().outbox[0].status, "rejected");
+    assert_eq!(a.history(b.id(), None, 5, "").unwrap().len(), 1);
+    assert_eq!(fs::read_dir(ar.path().join("files")).unwrap().count(), 0);
+    assert!(b.snapshot().unwrap().offers.is_empty());
+    fs::write(&path, b"original").unwrap();
+    let new_id = a.resend_rejected(&id, b.id()).await.unwrap();
+    assert_ne!(new_id, id);
+    fs::remove_file(&path).unwrap();
+    eventually(|| b.snapshot().unwrap().offers.iter().any(|o| o.id == new_id)).await;
+    b.decide_offer(&new_id, true).unwrap();
+    eventually(|| b.local_file(&new_id).is_ok()).await;
+    assert_eq!(
+        fs::read(b.local_file(&new_id).unwrap()).unwrap(),
+        b"original"
+    );
+    a.stop();
+    b.stop();
+}

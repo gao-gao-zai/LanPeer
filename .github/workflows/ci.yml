@@ -144,7 +144,7 @@ jobs:
           test -s "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" > "$RUNNER_TEMP/lanpeer-badging.txt"
           grep -E "^package:|^sdkVersion:|^targetSdkVersion:|^native-code:" "$RUNNER_TEMP/lanpeer-badging.txt"
-          grep -q "package: name='com.gaozai.lanpeer' versionCode='3004' versionName='0.3.4'" "$RUNNER_TEMP/lanpeer-badging.txt"
+          grep -q "package: name='com.gaozai.lanpeer' versionCode='3005' versionName='0.3.5'" "$RUNNER_TEMP/lanpeer-badging.txt"
           if grep -q "^application-debuggable" "$RUNNER_TEMP/lanpeer-badging.txt"; then exit 1; fi
           grep -q "^targetSdkVersion:'36'$" "$RUNNER_TEMP/lanpeer-badging.txt"
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump permissions "$apk" > "$RUNNER_TEMP/lanpeer-permissions.txt"

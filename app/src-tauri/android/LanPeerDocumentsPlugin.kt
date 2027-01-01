@@ -13,8 +13,37 @@ import app.tauri.plugin.Plugin
 @InvokeArg
 class DocumentArgs { lateinit var uri: String }
 
+@InvokeArg
+class PreviewArgs { lateinit var uris: Array<String> }
+
 @TauriPlugin
 class LanPeerDocumentsPlugin(private val activity: Activity) : Plugin(activity) {
+    // Query only display metadata, never open a stream or expose a content URI.
+    // A provider can be slow or offline, so keep the picker and WebView responsive.
+    @Command
+    fun previewDocuments(invoke: Invoke) {
+        val args = invoke.parseArgs(PreviewArgs::class.java)
+        val resolver = activity.contentResolver
+        kotlin.concurrent.thread(name = "LanPeer-document-names") {
+            val names = org.json.JSONArray()
+            for (raw in args.uris) {
+                val name = try {
+                    val uri = Uri.parse(raw)
+                    require(uri.scheme == "content")
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+                names.put(name?.take(256).orEmpty())
+            }
+            val result = JSObject()
+            result.put("names", names)
+            invoke.resolve(result)
+        }
+    }
+
     @Command
     fun openDocument(invoke: Invoke) {
         val args = invoke.parseArgs(DocumentArgs::class.java)

@@ -13,7 +13,7 @@ use crate::{
     },
     protocol::{self as p, envelope::Payload, Ack, Delivery, FileChunk, GroupManifest, Message},
     pairing::{self, PairSession, PairingBook},
-    store::{self, MessageView, Peer, Queued, Settings, Snapshot, Store},
+    store::{self, MessageView, Peer, Queued, Settings, Snapshot, Store, Targets},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -485,7 +485,7 @@ impl Node {
             file_hash: String::new(),
             folder_archive: false,
         };
-        self.enqueue(conversation, m, None, false)
+        self.enqueue(conversation, m, None, false, None)
     }
     fn enqueue(
         &self,
@@ -493,8 +493,15 @@ impl Node {
         mut msg: Message,
         path: Option<PathBuf>,
         owned: bool,
+        reissue: Option<(&str, &str)>,
     ) -> Result<String> {
         let (group, peers) = self.recipients(conversation)?;
+        let targets = if let Some((id, peer)) = reissue {
+            ensure!(peers.iter().any(|p| p == peer), "设备不在原会话中");
+            Targets::Reissue { id, peer }
+        } else {
+            Targets::All(&peers)
+        };
         msg.group_id = group.as_ref().map(|g| g.id.clone()).unwrap_or_default();
         msg.validate()?;
         let env = p::wrap(Payload::Delivery(Delivery {
@@ -507,7 +514,7 @@ impl Node {
             path.as_ref().and_then(|p| p.to_str()),
             owned,
             &env,
-            &peers,
+            targets,
         )?;
         Ok(msg.id)
     }
@@ -576,7 +583,7 @@ impl Node {
             file_hash: hash,
             folder_archive: dir,
         };
-        let result = self.enqueue(conversation, m, Some(stored.clone()), owned);
+        let result = self.enqueue(conversation, m, Some(stored.clone()), owned, None);
         if result.is_err() && owned {
             if let Some(parent) = stored.parent() {
                 let _ = fs::remove_dir_all(parent);
@@ -593,13 +600,35 @@ impl Node {
         name: String,
         reader: R,
     ) -> Result<String> {
-        self.import_reader(conversation, name, reader, None).await
+        self.import_reader(conversation, name, reader, None, None)
+            .await
     }
 
     /// Forward a new, independent copy of the exact attachment in history.
     /// A linked source may have been edited or replaced since it was sent.
     pub async fn forward_attachment(&self, id: &str, conversation: &str) -> Result<String> {
         let row = self.store()?.find_message(id)?.context("消息不存在")?;
+        self.copy_attachment(row, conversation, None).await
+    }
+
+    /// Explicit user action only. A receiver's declined ID remains terminal,
+    /// including when the original conversation was a group.
+    pub async fn resend_rejected(&self, id: &str, peer: &str) -> Result<String> {
+        let row = self
+            .store()?
+            .rejected_message(id, peer)?
+            .context("没有可重新发起的拒收请求")?;
+        let conversation = row.conversation.clone();
+        self.copy_attachment(row, &conversation, Some((id, peer)))
+            .await
+    }
+
+    async fn copy_attachment(
+        &self,
+        row: MessageView,
+        conversation: &str,
+        reissue: Option<(&str, &str)>,
+    ) -> Result<String> {
         let source = row.local_file.context("该消息没有本地附件")?;
         let meta =
             fs::symlink_metadata(&source).context("找不到本地附件，原文件可能已移动或删除")?;
@@ -614,6 +643,7 @@ impl Node {
             row.message.filename.clone(),
             file.take(row.message.file_size + 1),
             Some(row.message),
+            reissue,
         )
         .await
     }
@@ -624,6 +654,7 @@ impl Node {
         name: String,
         mut reader: R,
         original: Option<Message>,
+        reissue: Option<(&str, &str)>,
     ) -> Result<String> {
         use std::io::Write;
         let folder_archive = original.as_ref().is_some_and(|m| m.folder_archive);
@@ -688,7 +719,7 @@ impl Node {
             file_hash: hash,
             folder_archive,
         };
-        let result = self.enqueue(conversation, msg, Some(path.clone()), true);
+        let result = self.enqueue(conversation, msg, Some(path.clone()), true, reissue);
         if result.is_err() {
             if let Some(parent) = path.parent() {
                 let _ = fs::remove_dir_all(parent);
@@ -767,7 +798,7 @@ impl Node {
             file_hash: hash,
             folder_archive: false,
         };
-        let result = self.enqueue(conversation, m, Some(path.clone()), true);
+        let result = self.enqueue(conversation, m, Some(path.clone()), true, None);
         if result.is_err() {
             if let Some(parent) = path.parent() {
                 let _ = fs::remove_dir_all(parent);
@@ -789,7 +820,16 @@ impl Node {
         self.store()?.control(id, peer, action)
     }
     pub fn decide_offer(&self, id: &str, approve: bool) -> Result<()> {
-        self.store()?.offer_set(id, approve)
+        ensure!(
+            Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id),
+            "接收请求无效"
+        );
+        let partial = self.inner.root.join("partials").join(format!("{id}.part"));
+        // Share the lock with receive_file's offer check and writer registration.
+        // No new writer can start between a decline and removing the partial.
+        let busy = self.inner.receiving.lock().unwrap();
+        ensure!(!busy.contains(id), "正在接收文件，请在传输停止后再清理");
+        self.store()?.offer_set(id, approve, &partial)
     }
     pub fn local_file(&self, id: &str) -> Result<PathBuf> {
         let item = self
@@ -806,27 +846,29 @@ impl Node {
         Ok(())
     }
     pub fn delete_message(&self, id: &str, delete_owned_file: bool) -> Result<()> {
-        let item = self.store()?.delete_message(id)?;
-        if let Some(item) = item {
-            if delete_owned_file && item.owned {
-                if let Some(path) = item.local_file {
-                    let path = PathBuf::from(path);
-                    ensure!(
-                        path.starts_with(self.inner.root.join("files")),
-                        "managed path invalid"
-                    );
-                    match fs::remove_file(&path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
-                    };
-                    if let Some(dir) = path.parent() {
-                        let _ = fs::remove_dir(dir);
-                    }
+        self.store()?.delete_message(id, |item| {
+            if !delete_owned_file || !item.owned {
+                return Ok(());
+            }
+            let Some(path) = item.local_file.map(PathBuf::from) else {
+                return Ok(());
+            };
+            ensure!(
+                path.starts_with(self.inner.root.join("files")),
+                "managed path invalid"
+            );
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).context("无法删除本地副本，记录已保留，请关闭占用文件的程序后重试")
                 }
             }
-        }
-        Ok(())
+            if let Some(dir) = path.parent() {
+                let _ = fs::remove_dir(dir);
+            }
+            Ok(())
+        })
     }
     pub async fn export_backup(&self, destination: PathBuf) -> Result<()> {
         let node = self.clone();
@@ -1005,7 +1047,14 @@ impl Node {
             .await?;
             return Ok(());
         }
-        let status = self.store()?.offer(m, setting.auto_receive)?;
+        let status = {
+            let mut busy = self.inner.receiving.lock().unwrap();
+            let status = self.store()?.offer(m, setting.auto_receive)?;
+            if status == "approved" {
+                ensure!(busy.insert(m.id.clone()), "transfer already active");
+            }
+            status
+        };
         if status == "pending" {
             p::write_frame(io, &p::ack(p::ACK_PENDING, 0, "awaiting receiver approval")).await?;
             return Ok(());
@@ -1014,10 +1063,7 @@ impl Node {
             p::write_frame(io, &p::ack(p::ACK_REJECTED, 0, "receiver declined")).await?;
             return Ok(());
         }
-        {
-            let mut busy = self.inner.receiving.lock().unwrap();
-            ensure!(busy.insert(m.id.clone()), "transfer already active");
-        }
+        ensure!(status == "approved", "invalid offer state");
         let _guard = ReceivingGuard {
             node: self.clone(),
             id: m.id.clone(),
@@ -1073,7 +1119,16 @@ impl Node {
                 self.store()?.cert(&m.sender)?.is_some(),
                 "sender trust revoked"
             );
-            let frame = p::read_frame(io).await?;
+            let frame = match p::read_frame(io).await {
+                Ok(frame) => frame,
+                Err(err) => {
+                    // A stopped peer closes the stream before the next 150 ms
+                    // tick. Preserve the verified write offset for the UI.
+                    file.flush().await?;
+                    self.store()?.progress_in(&m.id, offset)?;
+                    return Err(err);
+                }
+            };
             let Some(Payload::Chunk(chunk)) = frame.payload else {
                 bail!("expected file chunk")
             };
@@ -1109,8 +1164,7 @@ impl Node {
         let path = partial.clone();
         let (_, hash) = tokio::task::spawn_blocking(move || hash_file(&path)).await??;
         if hash != m.file_hash {
-            tokio::fs::remove_file(&partial).await?;
-            self.store()?.progress_in(&m.id, 0)?;
+            self.store()?.offer_set(&m.id, false, &partial)?;
             p::write_frame(
                 io,
                 &p::ack(p::ACK_REJECTED, 0, "content hash mismatch; retry manually"),
@@ -1193,6 +1247,12 @@ impl Node {
             fingerprint(cert.as_ref()) == q.peer,
             "server certificate fingerprint mismatch"
         );
+        // A pause/cancel can arrive during TCP or TLS setup, before the
+        // very first byte of a queued text or file offer has been sent.
+        ensure!(
+            self.store()?.is_sending(&q.id, &q.peer)?,
+            "transfer stopped"
+        );
         p::write_frame(&mut io, &q.envelope).await?;
         let first = read_ack(&mut io).await?;
         if first.status != p::ACK_READY {
@@ -1235,6 +1295,7 @@ impl Node {
             }
             // Check cancellation/pause each chunk, but persist progress at ~6 Hz.
             if !self.store()?.is_sending(&q.id, &q.peer)? {
+                self.store()?.checkpoint_out(&q.id, &q.peer, offset)?;
                 bail!("transfer stopped")
             }
             let len = ((m.file_size - offset).min(p::CHUNK as u64)) as usize;
@@ -1249,7 +1310,9 @@ impl Node {
             .await?;
             offset += len as u64;
             if last_report.elapsed() >= Duration::from_millis(150) || offset == m.file_size {
-                let _ = self.store()?.progress_out(&q.id, &q.peer, offset)?;
+                if !self.store()?.progress_out(&q.id, &q.peer, offset)? {
+                    self.store()?.checkpoint_out(&q.id, &q.peer, offset)?;
+                }
                 last_report = Instant::now();
             }
         }
@@ -1378,4 +1441,72 @@ fn archive_folder(root: &Path, to: &Path) -> Result<()> {
     }
     zip.finish()?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod deletion_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_unlink_keeps_history_search_and_queue_for_retry() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let config = Config {
+            bind: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+            discovery: false,
+        };
+        let a = Node::start(scratch.path().join("sender"), config.clone()).await?;
+        let b = Node::start(scratch.path().join("receiver"), config).await?;
+        a.confirm_pair(&b.pair_code()?, "127.0.0.1", b.id())?;
+        // Keep this fixture pending: only A knows B.
+        let source = scratch.path().join("example.txt");
+        fs::write(&source, b"example")?;
+        let id = a.send_file(b.id(), source.clone(), true).await?;
+        let copy = a.local_file(&id)?;
+        assert!(a.delete_message(&id, true).is_err());
+        assert_eq!(fs::read(&copy)?, b"example");
+        a.control_transfer(&id, b.id(), "cancel")?;
+
+        // Windows denies unlink while held without FILE_SHARE_DELETE.
+        // Elsewhere, a directory at the same path forces a portable I/O error.
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).share_mode(0).open(&copy)?
+        };
+        #[cfg(not(windows))]
+        {
+            fs::rename(&copy, copy.with_extension("saved"))?;
+            fs::create_dir(&copy)?;
+        }
+        assert!(a.delete_message(&id, true).is_err());
+        let rows = a.history(b.id(), None, 10, "example")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message.id, id);
+        assert_eq!(rows[0].cancelled, 1);
+        assert_eq!(a.snapshot()?.outbox.len(), 1);
+        #[cfg(windows)]
+        drop(lock);
+        #[cfg(not(windows))]
+        {
+            fs::remove_dir(&copy)?;
+            fs::rename(copy.with_extension("saved"), &copy)?;
+        }
+        a.delete_message(&id, true)?;
+        assert!(!copy.exists());
+        assert!(a.history(b.id(), None, 10, "example")?.is_empty());
+        assert!(a.snapshot()?.outbox.is_empty());
+
+        let linked = a.send_file(b.id(), source.clone(), false).await?;
+        a.control_transfer(&linked, b.id(), "cancel")?;
+        a.delete_message(&linked, true)?;
+        assert_eq!(fs::read(&source)?, b"example");
+        let kept = a.send_file(b.id(), source.clone(), true).await?;
+        let retained = a.local_file(&kept)?;
+        a.control_transfer(&kept, b.id(), "cancel")?;
+        a.delete_message(&kept, false)?;
+        assert_eq!(fs::read(retained)?, b"example");
+        a.stop();
+        b.stop();
+        Ok(())
+    }
 }

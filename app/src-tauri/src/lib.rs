@@ -46,6 +46,23 @@ mod documents {
             })
             .build()
     }
+    #[derive(Serialize)]
+    struct PreviewArgs {
+        uris: Vec<String>,
+    }
+    #[derive(Deserialize)]
+    struct Preview {
+        names: Vec<String>,
+    }
+    pub async fn names(app: tauri::AppHandle, uris: Vec<String>) -> ApiResult<Vec<String>> {
+        let result: Preview = app
+            .state::<AndroidDocuments>()
+            .0
+            .run_mobile_plugin_async("previewDocuments", PreviewArgs { uris })
+            .await
+            .map_err(err)?;
+        Ok(result.names)
+    }
     pub async fn open(app: tauri::AppHandle, uri: String) -> ApiResult<(String, std::fs::File)> {
         let opened: Opened = app
             .state::<AndroidDocuments>()
@@ -159,6 +176,18 @@ fn send_text(node: State<'_, Node>, conversation: String, text: String) -> ApiRe
     node.send_text(&conversation, &text).map_err(err)
 }
 #[tauri::command]
+async fn document_names(_app: tauri::AppHandle, uris: Vec<String>) -> ApiResult<Vec<String>> {
+    if uris.len() > 32 || !uris.iter().all(|u| u.starts_with("content://")) {
+        return Err("请选择至多 32 份系统文档".into());
+    }
+    #[cfg(target_os = "android")]
+    {
+        documents::names(_app, uris).await
+    }
+    #[cfg(not(target_os = "android"))]
+    Err("系统文档预览仅支持 Android。".into())
+}
+#[tauri::command]
 async fn send_file(
     _app: tauri::AppHandle,
     node: State<'_, Node>,
@@ -192,6 +221,10 @@ async fn send_pasted(
     node.send_pasted(&conversation, name, bytes)
         .await
         .map_err(err)
+}
+#[tauri::command]
+async fn resend_rejected(node: State<'_, Node>, id: String, peer: String) -> ApiResult<String> {
+    node.resend_rejected(&id, &peer).await.map_err(err)
 }
 #[tauri::command]
 fn transfer_control(
@@ -401,6 +434,7 @@ pub fn run() {
             create_group,
             history,
             send_text,
+            document_names,
             send_file,
             send_pasted,
             read_windows_clipboard,
@@ -408,6 +442,7 @@ pub fn run() {
             reveal_attachment,
             drag_attachment,
             transfer_control,
+            resend_rejected,
             decide_offer,
             open_attachment,
             save_attachment,

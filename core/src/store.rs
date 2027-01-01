@@ -51,6 +51,12 @@ pub struct MessageView {
     pub outgoing: bool,
     pub delivered: u32,
     pub recipients: u32,
+    #[serde(default)]
+    pub rejected: u32,
+    #[serde(default)]
+    pub cancelled: u32,
+    #[serde(default)]
+    pub reissued: u32,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,6 +110,10 @@ pub struct Snapshot {
 pub(crate) struct Store {
     conn: Connection,
 }
+pub(crate) enum Targets<'a> {
+    All(&'a [String]),
+    Reissue { id: &'a str, peer: &'a str },
+}
 pub(crate) struct Queued {
     pub id: String,
     pub peer: String,
@@ -130,11 +140,17 @@ fn read_view(row: &Row<'_>) -> rusqlite::Result<MessageView> {
         outgoing: row.get(5)?,
         delivered: row.get(6)?,
         recipients: row.get(7)?,
+        rejected: row.get(8)?,
+        cancelled: row.get(9)?,
+        reissued: row.get(10)?,
     })
 }
 const VIEW_SQL: &str = "SELECT m.rowid,m.conversation,m.payload,m.local_file,m.owned,m.outgoing,
  (SELECT count(*) FROM outbox o WHERE o.message_id=m.id AND o.status='sent'),
- (SELECT count(*) FROM outbox o WHERE o.message_id=m.id) FROM messages m";
+ (SELECT count(*) FROM outbox o WHERE o.message_id=m.id),
+ (SELECT count(*) FROM outbox o WHERE o.message_id=m.id AND o.status='rejected'),
+ (SELECT count(*) FROM outbox o WHERE o.message_id=m.id AND o.status='cancelled'),
+ (SELECT count(*) FROM outbox o WHERE o.message_id=m.id AND o.status='reissued') FROM messages m";
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -156,6 +172,7 @@ impl Store {
                 status TEXT NOT NULL DEFAULT 'queued',sent INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,next_attempt INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(message_id,peer));
             CREATE INDEX IF NOT EXISTS outbox_schedule ON outbox(status,next_attempt,seq);
+            CREATE INDEX IF NOT EXISTS outbox_cancelled ON outbox(seq) WHERE status='cancelled';
             CREATE TABLE IF NOT EXISTS received_receipts(id TEXT PRIMARY KEY, conversation TEXT NOT NULL, payload_hash TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY, sender TEXT NOT NULL,payload BLOB NOT NULL,name TEXT NOT NULL,size INTEGER NOT NULL,received INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL);
@@ -209,7 +226,7 @@ impl Store {
                 == 1,
             "peer already revoked or unknown"
         );
-        self.conn.execute("UPDATE outbox SET status='cancelled',error='trust revoked' WHERE peer=?1 AND status!='sent'",[id])?;
+        self.conn.execute("UPDATE outbox SET status='cancelled',error='trust revoked' WHERE peer=?1 AND status IN ('sending','queued','paused')",[id])?;
         Ok(())
     }
     pub fn set_address(&self, id: &str, addr: &str) -> Result<()> {
@@ -327,17 +344,39 @@ impl Store {
         path: Option<&str>,
         owned: bool,
         env: &Envelope,
-        recipients: &[String],
+        targets: Targets<'_>,
     ) -> Result<()> {
-        ensure!(!recipients.is_empty(), "no recipients");
         let tx = self.conn.transaction()?;
         tx.execute("INSERT INTO messages(id,conversation,sender,payload,text,filename,at,outgoing,local_file,owned) VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9)",
             params![msg.id,conversation,msg.sender,msg.encode_to_vec(),msg.text,msg.filename,msg.sent_at,path,owned])?;
-        for peer in recipients {
+        let encoded = env.encode_to_vec();
+        let queue = |peer: &str| {
             tx.execute(
                 "INSERT INTO outbox(message_id,peer,envelope,path) VALUES(?1,?2,?3,?4)",
-                params![msg.id, peer, env.encode_to_vec(), path],
-            )?;
+                params![msg.id, peer, encoded, path],
+            )
+        };
+        match targets {
+            Targets::All(peers) => {
+                ensure!(!peers.is_empty(), "no recipients");
+                for peer in peers {
+                    queue(peer)?;
+                }
+            }
+            Targets::Reissue { id, peer } => {
+                // Claim the declined delivery and insert its replacement atomically.
+                // Two clicks may finish copying together, but only one may enqueue.
+                ensure!(
+                    tx.execute(
+                        "UPDATE outbox SET status='reissued'
+                         WHERE message_id=?1 AND peer=?2 AND status='rejected'
+                         AND EXISTS(SELECT 1 FROM peers WHERE id=?2 AND trusted=1)",
+                        params![id, peer],
+                    )? == 1,
+                    "原请求已处理或设备已取消信任"
+                );
+                queue(peer)?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -432,15 +471,24 @@ impl Store {
         )?;
         Ok(state.into())
     }
-    pub fn offer_set(&self, id: &str, approve: bool) -> Result<()> {
-        let state = if approve { "approved" } else { "declined" };
-        ensure!(
-            self.conn.execute(
-                "UPDATE offers SET status=?2 WHERE id=?1 AND status='pending'",
-                params![id, state]
-            )? == 1,
-            "offer is not pending"
-        );
+    pub fn offer_set(&mut self, id: &str, approve: bool, partial: &Path) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let sql = if approve {
+            "UPDATE offers SET status='approved' WHERE id=?1 AND status='pending'"
+        } else {
+            "UPDATE offers SET status='declined',received=0
+             WHERE id=?1 AND status IN ('pending','approved')"
+        };
+        ensure!(tx.execute(sql, [id])? == 1, "该接收请求已处理");
+        if !approve {
+            // A failed unlink must keep the offer visible so cleanup can be retried.
+            match std::fs::remove_file(partial) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn progress_in(&self, id: &str, got: u64) -> Result<()> {
@@ -486,16 +534,38 @@ impl Store {
         )?;
         Ok(n == 1)
     }
+    // A pause can land between periodic UI updates. Save the writer's actual
+    // offset without changing the user's choice to pause, cancel or resume.
+    pub fn checkpoint_out(&self, id: &str, peer: &str, sent: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET sent=?3 WHERE message_id=?1 AND peer=?2
+             AND status IN ('paused','cancelled','queued')",
+            params![id, peer, sent],
+        )?;
+        Ok(())
+    }
     pub fn finish(&self, q: &Queued, state: &str, error: &str) -> Result<()> {
         let delay = 2_i64.pow((q.attempts + 1).min(5)) * 1000;
-        self.conn.execute("UPDATE outbox SET status=?3,error=?4,attempts=attempts+1,next_attempt=?5 WHERE message_id=?1 AND peer=?2 AND status='sending'",
-            params![q.id,q.peer,state,error.chars().take(240).collect::<String>(),now()+delay])?;
+        // A terminal ACK may race a local pause/cancel after the final write.
+        // Honor it, but never let a transient failure reactivate a stopped task.
+        self.conn.execute(
+            "UPDATE outbox SET status=?3,error=?4,attempts=attempts+1,next_attempt=?5
+             WHERE message_id=?1 AND peer=?2 AND (status='sending' OR
+                (?3 IN ('sent','rejected') AND status IN ('paused','cancelled','queued')))",
+            params![
+                q.id,
+                q.peer,
+                state,
+                error.chars().take(240).collect::<String>(),
+                now() + delay
+            ],
+        )?;
         Ok(())
     }
     pub fn control(&self, id: &str, peer: &str, action: &str) -> Result<()> {
         let sql= match action { "pause"=>"UPDATE outbox SET status='paused' WHERE message_id=?1 AND peer=?2 AND status IN ('sending','queued')",
-          "resume"=>"UPDATE outbox SET status='queued',next_attempt=0,attempts=0,error='' WHERE message_id=?1 AND peer=?2 AND status IN ('paused','rejected','queued','cancelled')",
-          "cancel"=>"UPDATE outbox SET status='cancelled' WHERE message_id=?1 AND peer=?2 AND status IN ('paused','queued','sending','rejected')",
+          "resume"=>"UPDATE outbox SET status='queued',next_attempt=0,attempts=0,error='' WHERE message_id=?1 AND peer=?2 AND status IN ('paused','queued','cancelled')",
+          "cancel"=>"UPDATE outbox SET status='cancelled' WHERE message_id=?1 AND peer=?2 AND status IN ('paused','queued','sending')",
           _=>anyhow::bail!("unknown transfer action") };
         ensure!(
             self.conn.execute(sql, params![id, peer])? == 1,
@@ -527,20 +597,43 @@ impl Store {
         let sql = format!("{VIEW_SQL} WHERE m.id=?1");
         Ok(self.conn.query_row(&sql, [id], read_view).optional()?)
     }
-    pub fn delete_message(&mut self, id: &str) -> Result<Option<MessageView>> {
-        let Some(row) = self.find_message(id)? else {
-            return Ok(None);
-        };
+    pub fn rejected_message(&self, id: &str, peer: &str) -> Result<Option<MessageView>> {
+        let sql = format!(
+            "{VIEW_SQL} WHERE m.id=?1 AND m.outgoing=1 AND EXISTS(
+                SELECT 1 FROM outbox o WHERE o.message_id=m.id AND o.peer=?2 AND o.status='rejected'
+             )"
+        );
+        Ok(self
+            .conn
+            .query_row(&sql, params![id, peer], read_view)
+            .optional()?)
+    }
+    pub fn delete_message(
+        &mut self,
+        id: &str,
+        remove_copy: impl FnOnce(MessageView) -> Result<()>,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let count:i64=tx.query_row("SELECT count(*) FROM outbox WHERE message_id=?1 AND status IN('sending','queued','paused')",[id],|r|r.get(0))?;
+        let sql = format!("{VIEW_SQL} WHERE m.id=?1");
+        let Some(row) = tx.query_row(&sql, [id], read_view).optional()? else {
+            return Ok(());
+        };
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM outbox WHERE message_id=?1 AND status IN ('sending','queued','paused')",
+            [id],
+            |r| r.get(0),
+        )?;
         ensure!(
             count == 0,
             "cancel pending transfers before deleting their message"
         );
         tx.execute("DELETE FROM outbox WHERE message_id=?1", [id])?;
         tx.execute("DELETE FROM messages WHERE id=?1", [id])?;
+        // Stage all DB changes first. An unlink failure (e.g. a Windows sharing
+        // violation) rolls back the message, its FTS entry and its outbox rows.
+        remove_copy(row)?;
         tx.commit()?;
-        Ok(Some(row))
+        Ok(())
     }
     pub fn snapshot(&self, id: &str, port: u16) -> Result<Snapshot> {
         let peers = self.peers()?;
@@ -587,14 +680,29 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut stmt=self.conn.prepare("SELECT o.message_id,o.peer,o.status,o.sent,o.error,m.payload FROM outbox o LEFT JOIN messages m ON m.id=o.message_id WHERE o.status!='sent' ORDER BY o.seq DESC LIMIT 256")?;
+        // Bound only cancelled history. An older active or rejected item must
+        // stay actionable even with hundreds of newer tasks in another chat.
+        // Do not load or decode entire text messages for the transfer panel.
+        let mut stmt = self.conn.prepare(
+            "WITH recent_cancelled AS (
+                SELECT seq FROM outbox WHERE status='cancelled' ORDER BY seq DESC LIMIT 256
+             ), visible AS (
+                SELECT seq FROM outbox WHERE status IN ('queued','paused','sending','rejected')
+                UNION ALL SELECT seq FROM recent_cancelled
+             )
+             SELECT o.message_id,o.peer,o.status,o.sent,o.error,
+                    CASE WHEN m.filename!='' THEN m.payload END, m.id IS NOT NULL
+             FROM visible v JOIN outbox o ON v.seq=o.seq LEFT JOIN messages m ON m.id=o.message_id
+             ORDER BY CASE o.status WHEN 'sending' THEN 0 WHEN 'queued' THEN 1
+                        WHEN 'paused' THEN 2 WHEN 'rejected' THEN 3 ELSE 4 END, o.seq DESC",
+        )?;
         let outbox = stmt
             .query_map([], |r| {
                 let msg: Option<Vec<u8>> = r.get(5)?;
                 let msg = msg.map(decode).transpose()?;
                 let (name, total) = match msg {
-                    Some(m) if m.is_file() => (m.filename, m.file_size),
-                    Some(_) => (String::from("文本消息"), 0),
+                    Some(m) => (m.filename, m.file_size),
+                    None if r.get::<_, bool>(6)? => (String::from("文本消息"), 0),
                     None => (String::from("群组邀请"), 0),
                 };
                 Ok(OutboxView {
@@ -631,5 +739,73 @@ impl Store {
     pub fn backup_db(&self, to: &Path) -> Result<()> {
         self.conn.backup(rusqlite::DatabaseName::Main, to, None)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupt_records_progress_without_reactivating_the_task() {
+        let db = Store::open(Path::new(":memory:")).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO outbox(message_id,peer,envelope) VALUES('id','peer',X'')",
+                [],
+            )
+            .unwrap();
+        let q = db.next().unwrap().unwrap();
+        db.control(&q.id, &q.peer, "pause").unwrap();
+        db.checkpoint_out(&q.id, &q.peer, 1310720).unwrap();
+        db.finish(&q, "queued", "transfer stopped").unwrap();
+        let t = db.snapshot("me", 0).unwrap().outbox.remove(0);
+        assert_eq!(t.status, "paused");
+        assert_eq!(t.sent, 1310720);
+        assert!(db.next().unwrap().is_none());
+        db.control(&q.id, &q.peer, "resume").unwrap();
+        let q = db.next().unwrap().unwrap();
+        db.control(&q.id, &q.peer, "cancel").unwrap();
+        db.finish(&q, "rejected", "receiver declined").unwrap();
+        assert!(db.control(&q.id, &q.peer, "resume").is_err());
+        assert!(db.next().unwrap().is_none());
+        assert_eq!(db.snapshot("me", 0).unwrap().outbox[0].status, "rejected");
+    }
+
+    #[test]
+    fn active_tasks_and_rejections_survive_a_full_page_of_cancellations() {
+        let db = Store::open(Path::new(":memory:")).unwrap();
+        let add =
+            |id: &str, status: &str| {
+                db.conn.execute(
+                "INSERT INTO outbox(message_id,peer,envelope,status) VALUES(?1,'peer',X'',?2)",
+                params![id, status],
+            ).unwrap();
+            };
+        add("active", "sending");
+        for i in 0..256 {
+            add(&format!("old-{i}"), "cancelled");
+        }
+        let tasks = db.snapshot("me", 0).unwrap().outbox;
+        assert!(tasks.iter().any(|t| t.message_id == "active"));
+        add("paused", "paused");
+        add("declined", "rejected");
+        add("done", "sent");
+        for i in 0..300 {
+            add(&format!("next-{i}"), "queued");
+        }
+        add("last", "cancelled");
+        let tasks = db.snapshot("me", 0).unwrap().outbox;
+        assert_eq!(tasks.iter().filter(|t| t.status == "queued").count(), 300);
+        assert_eq!(
+            tasks.iter().filter(|t| t.status == "cancelled").count(),
+            256
+        );
+        for id in ["active", "paused", "declined", "last"] {
+            assert!(tasks.iter().any(|t| t.message_id == id));
+        }
+        assert!(!tasks
+            .iter()
+            .any(|t| t.message_id == "done" || t.message_id == "old-0"));
     }
 }

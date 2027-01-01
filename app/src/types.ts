@@ -2,7 +2,7 @@ export interface Peer {id:string;name:string;address:string;trusted:boolean}
 export interface Group {id:string;title:string;owner:string;members:string[]}
 export interface Conversation {id:string;title:string;group:boolean;last:string;updated:number}
 export interface Message {id:string;sender:string;groupId:string;sentAt:number;text:string;filename:string;fileSize:number;fileHash:string;folderArchive:boolean}
-export interface MessageView {rowId:number;conversation:string;message:Message;localFile:string|null;owned:boolean;outgoing:boolean;delivered:number;recipients:number}
+export interface MessageView {rowId:number;conversation:string;message:Message;localFile:string|null;owned:boolean;outgoing:boolean;delivered:number;recipients:number;rejected?:number;cancelled?:number;reissued?:number}
 export interface Offer {id:string;sender:string;name:string;size:number;received:number;status:string}
 export interface OutboxView {messageId:string;peerId:string;status:string;sent:number;error:string;name:string;total:number}
 export interface Settings {name:string;autoReceive:boolean;maxReceiveBytes:number}
