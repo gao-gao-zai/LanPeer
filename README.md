@@ -4,11 +4,11 @@
 
 > 当前为 **0.3.x 开发预览**，尚未完成 Windows / Android 物理设备的全面验收，不应视为成熟的安全通讯产品。
 
-本地开发版 [0.3.7](docs/CHANGELOG-0.3.7.md) 在聊天中显示双端传输进度，保留 [0.3.6](docs/CHANGELOG-0.3.6.md) 的侧栏拖放确认，沿用 [0.3.5](docs/CHANGELOG-0.3.5.md) 的批量发送、任务恢复和历史分页修复。以下版本链接指向以前的发行资产。
+当前开发版 [0.3.7](docs/CHANGELOG-0.3.7.md) 在聊天中显示双端传输进度，保留 [0.3.6](docs/CHANGELOG-0.3.6.md) 的侧栏拖放确认，沿用 [0.3.5](docs/CHANGELOG-0.3.5.md) 的批量发送、任务恢复和历史分页修复。以下版本链接指向以前的发行资产。
 
 ## 下载与版本
 
-[GitHub Releases · v0.3.3 预览版](https://github.com/gao-gao-zai/LanPeer/releases/tag/v0.3.3)（仓库目前为私有，下载需有访问权限）。
+[GitHub Releases · v0.3.3 预览版](https://github.com/gao-gao-zai/LanPeer/releases/tag/v0.3.3)。下面的旧版下载链接对应各自标注的发行版本。
 
 | 平台 | 下载 | 对应源码及签名 |
 | --- | --- | --- |
@@ -37,3 +37,7 @@ Android 安装包并非由 0.3.3 标签直接构建。旧临时调试签名 Andr
 开发预览已接入 Android 普通文档流式读取/另存为（仍待实机验证）；还需要 Android 目录提供器、系统分享、后台接收、系统通知、恢复工具、动态群成员、实机窗口/网络/性能与安全验收。不要把预览当作成熟的安全通讯产品。
 
 历史 UI 设计说明：[0.2 设计与验证](docs/UI-DESIGN.md)。0.3.x 包含后续线描动效及 Windows 附件和窗口交互改进，实际更新见上方发行说明。
+
+## 许可证
+
+LanPeer 自有源码和原创素材采用 [MIT 许可证](LICENSE)。使用、修改和分发时请保留版权声明和许可文本。第三方组件分别遵循各自的授权，详见[第三方许可与归属](THIRD_PARTY_NOTICES.md)。

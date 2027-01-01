@@ -2,6 +2,7 @@
 name="lanpeer"
 version="0.3.7"
 edition="2021"
+license="MIT"
 [lib]
 name="lanpeer_app"
 crate-type=["staticlib","cdylib","rlib"]
